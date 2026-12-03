@@ -7,6 +7,7 @@
 // those terms.
 
 use crate::{
+    ErrorChain,
     app_set::{AppSet, AppSetExt as _},
     async_generator,
     common::{App, CheckOptions, CheckTiming},
@@ -484,7 +485,7 @@ where
         }
         info!("Rebooting the system at the end of a successful update");
         if let Err(e) = self.installer.perform_reboot().await {
-            error!("Unable to reboot the system: {}", e);
+            error!("Unable to reboot the system: {:#}", e);
         }
     }
 
@@ -696,7 +697,7 @@ where
             storage.remove_or_log(CONSECUTIVE_FAILED_INSTALL_ATTEMPTS).await;
         } else if let Err(e) = storage.set_int(CONSECUTIVE_FAILED_INSTALL_ATTEMPTS, attempts).await
         {
-            error!("Unable to persist {}: {}", CONSECUTIVE_FAILED_INSTALL_ATTEMPTS, e);
+            error!("Unable to persist {}: {}", CONSECUTIVE_FAILED_INSTALL_ATTEMPTS, ErrorChain(&e));
         }
     }
 
@@ -892,7 +893,7 @@ where
             {
                 Ok(plan) => plan,
                 Err(e) => {
-                    error!("Unable to construct install plan! {}", e);
+                    error!("Unable to construct install plan! {}", ErrorChain(&e));
                     Self::yield_state(State::InstallingUpdate, co).await;
                     Self::yield_state(State::InstallationError, co).await;
                     self.report_omaha_event_and_update_context(
@@ -1126,7 +1127,7 @@ where
             {
                 let mut storage = self.storage_ref.lock().await;
                 if let Err(e) = storage.set_time(UPDATE_FINISH_TIME, update_finish_time).await {
-                    error!("Unable to persist {}: {}", UPDATE_FINISH_TIME, e);
+                    error!("Unable to persist {}: {}", UPDATE_FINISH_TIME, ErrorChain(&e));
                 }
                 let app_set = self.app_set.lock().await;
                 let system_app_id = app_set.get_system_app_id();
@@ -1137,7 +1138,7 @@ where
                         "UNKNOWN"
                     });
                     if let Err(e) = storage.set_string(TARGET_VERSION, target_version).await {
-                        error!("Unable to persist {}: {}", TARGET_VERSION, e);
+                        error!("Unable to persist {}: {}", TARGET_VERSION, ErrorChain(&e));
                     }
                 }
                 storage.commit_or_log().await;
@@ -1401,11 +1402,11 @@ where
         }
         // Update INSTALL_PLAN_ID and UPDATE_FIRST_SEEN_TIME for new update.
         if let Err(e) = storage.set_string(INSTALL_PLAN_ID, install_plan_id).await {
-            error!("Unable to persist {}: {}", INSTALL_PLAN_ID, e);
+            error!("Unable to persist {}: {}", INSTALL_PLAN_ID, ErrorChain(&e));
             return now;
         }
         if let Err(e) = storage.set_time(UPDATE_FIRST_SEEN_TIME, now).await {
-            error!("Unable to persist {}: {}", UPDATE_FIRST_SEEN_TIME, e);
+            error!("Unable to persist {}: {}", UPDATE_FIRST_SEEN_TIME, ErrorChain(&e));
             let _ = storage.remove(INSTALL_PLAN_ID).await;
             return now;
         }

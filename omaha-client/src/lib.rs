@@ -29,3 +29,19 @@ pub mod storage;
 pub mod time;
 pub mod unless;
 pub mod version;
+
+/// Formats a `std::error::Error` and its `.source()` chain inline (`outer: inner: root`),
+/// matching `anyhow`'s `{:#}` format without requiring `Send + Sync + 'static`.
+pub(crate) struct ErrorChain<'a>(pub(crate) &'a dyn std::error::Error);
+
+impl std::fmt::Display for ErrorChain<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)?;
+        let mut source = self.0.source();
+        while let Some(err) = source {
+            write!(f, ": {err}")?;
+            source = err.source();
+        }
+        Ok(())
+    }
+}

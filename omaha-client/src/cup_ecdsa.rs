@@ -636,7 +636,7 @@ mod tests {
 
         let response: Response<Vec<u8>> = hyper::Response::builder()
             .status(200)
-            .header(ETAG, "\u{FEFF}")
+            .header(ETAG, "\u{FEFF}".as_bytes())
             .body("foo".as_bytes().to_vec())?;
 
         assert_matches!(

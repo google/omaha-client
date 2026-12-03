@@ -38,7 +38,6 @@ pub trait AppSetExt: AppSet {
     }
 
     /// Load data from |storage|, only overwrite existing fields if data exists.
-    #[must_use]
     fn load<'a>(&'a mut self, storage: &'a impl Storage) -> LocalBoxFuture<'a, ()> {
         async move {
             for app in self.iter_mut_apps() {
@@ -51,7 +50,6 @@ pub trait AppSetExt: AppSet {
     /// Persist cohort and user counting to |storage|, will try to set all of them to storage even
     /// if previous set fails.
     /// It will NOT call commit() on |storage|, caller is responsible to call commit().
-    #[must_use]
     fn persist<'a>(&'a self, storage: &'a mut impl Storage) -> LocalBoxFuture<'a, ()> {
         async move {
             for app in self.get_apps() {

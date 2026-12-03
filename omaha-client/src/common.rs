@@ -10,6 +10,7 @@
 //! library.  Many of these don't belong to a specific sub-module.
 
 use crate::{
+    ErrorChain,
     protocol::{self, Cohort, request::InstallSource},
     storage::Storage,
     time::PartialComplexTime,
@@ -130,7 +131,7 @@ impl App {
         match serde_json::to_string(&persisted_app) {
             Ok(json) => {
                 if let Err(e) = storage.set_string(&self.id, &json).await {
-                    error!("Unable to persist cohort id: {}", e);
+                    error!("Unable to persist cohort id: {}", ErrorChain(&e));
                 }
             }
             Err(e) => {

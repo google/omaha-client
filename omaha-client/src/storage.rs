@@ -6,6 +6,7 @@
 // This file may not be copied, modified, or distributed except according to
 // those terms.
 
+use crate::ErrorChain;
 use crate::time::system_time_conversion::{
     checked_system_time_to_micros_from_epoch, micros_from_epoch_to_system_time,
 };
@@ -140,12 +141,16 @@ pub trait StorageExt: Storage {
 
     /// Remove the value for |key| from the backing store, log an error message on error.
     fn remove_or_log<'a>(&'a mut self, key: &'a str) -> BoxFuture<'a, ()> {
-        self.remove(key).unwrap_or_else(move |e| error!("Unable to remove {}: {}", key, e)).boxed()
+        self.remove(key)
+            .unwrap_or_else(move |e| error!("Unable to remove {}: {}", key, ErrorChain(&e)))
+            .boxed()
     }
 
     /// Persist all cached values to storage, log an error message on error.
     fn commit_or_log(&mut self) -> BoxFuture<'_, ()> {
-        self.commit().unwrap_or_else(|e| error!("Unable to commit persisted data: {}", e)).boxed()
+        self.commit()
+            .unwrap_or_else(|e| error!("Unable to commit persisted data: {}", ErrorChain(&e)))
+            .boxed()
     }
 }
 

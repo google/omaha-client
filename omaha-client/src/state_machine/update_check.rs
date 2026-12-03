@@ -9,6 +9,7 @@
 /// The update_check module contains the structures and functions for performing a single update
 /// check with Omaha.
 use crate::{
+    ErrorChain,
     common::{ProtocolState, UpdateCheckSchedule, UserCounting},
     protocol::Cohort,
     storage::{Storage, StorageExt},
@@ -83,7 +84,7 @@ impl Context {
             )
             .await
         {
-            error!("Unable to persist {}: {}", LAST_UPDATE_TIME, e);
+            error!("Unable to persist {}: {}", LAST_UPDATE_TIME, ErrorChain(&e));
         }
 
         if let Err(e) = storage
@@ -96,7 +97,7 @@ impl Context {
             )
             .await
         {
-            error!("Unable to persist {}: {}", SERVER_DICTATED_POLL_INTERVAL, e);
+            error!("Unable to persist {}: {}", SERVER_DICTATED_POLL_INTERVAL, ErrorChain(&e));
         }
 
         // By converting to an option, set_option_int will clean up storage associated with this
@@ -116,7 +117,7 @@ impl Context {
             )
             .await
         {
-            error!("Unable to persist {}: {}", CONSECUTIVE_FAILED_UPDATE_CHECKS, e);
+            error!("Unable to persist {}: {}", CONSECUTIVE_FAILED_UPDATE_CHECKS, ErrorChain(&e));
         }
     }
 }

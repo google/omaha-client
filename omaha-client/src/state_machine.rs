@@ -34,7 +34,7 @@ use futures::{
     prelude::*,
     select,
 };
-use http::{Response as HttpResponse, response::Parts};
+use http::{Response as HttpResponse, response::Parts, uri::Scheme};
 use log::{error, info, warn};
 use p256::ecdsa::DerSignature;
 use std::{
@@ -1247,8 +1247,8 @@ where
     /// This function also converts an HTTP error response into an Error, to divert those into the
     /// error handling paths instead of the Ok() path.
     ///
-    /// If a valid X-Retry-After header is found in the response, this function will update the
-    /// server dictated poll interval in context.
+    /// If a valid X-Retry-After header is found in an HTTPS response, this function will update
+    /// the server dictated poll interval in context.
     async fn do_omaha_request_and_update_context<'a>(
         &'a mut self,
         builder: &RequestBuilder<'a>,
@@ -1256,6 +1256,7 @@ where
     ) -> Result<(Parts, Vec<u8>, Option<RequestMetadata>, Option<DerSignature>), OmahaRequestError>
     {
         let (request, request_metadata) = builder.build(self.cup_handler.as_ref())?;
+        let is_https = request.uri().scheme() == Some(&Scheme::HTTPS);
         let response = Self::make_request(&mut self.http, request).await?;
 
         let signature: Option<DerSignature> = if let (Some(handler), Some(metadata)) =
@@ -1274,30 +1275,36 @@ where
 
         let (parts, body) = response.into_parts();
 
-        // Clients MUST respect this header even if paired with non-successful HTTP response code.
-        let server_dictated_poll_interval = parts.headers.get(X_RETRY_AFTER).and_then(|header| {
-            match header
-                .to_str()
-                .map_err(|e| anyhow!(e))
-                .and_then(|s| s.parse::<u64>().map_err(|e| anyhow!(e)))
-            {
-                Ok(seconds) => {
-                    // Servers SHOULD NOT send a value in excess of 86400 (24 hours), and clients
-                    // SHOULD treat values greater than 86400 as 86400.
-                    Some(Duration::from_secs(min(seconds, 86400)))
-                }
-                Err(e) => {
-                    error!("Unable to parse {} header: {:#}", X_RETRY_AFTER, e);
-                    None
-                }
+        // Clients MUST respect this header even if paired with non-successful HTTP response code,
+        // but only over HTTPS since HTTP headers are not covered by CUP signatures.
+        if is_https {
+            let server_dictated_poll_interval =
+                parts.headers.get(X_RETRY_AFTER).and_then(|header| {
+                    match header
+                        .to_str()
+                        .map_err(|e| anyhow!(e))
+                        .and_then(|s| s.parse::<u64>().map_err(|e| anyhow!(e)))
+                    {
+                        Ok(seconds) => {
+                            // Servers SHOULD NOT send a value in excess of 86400 (24 hours), and
+                            // clients SHOULD treat values greater than 86400 as 86400.
+                            Some(Duration::from_secs(min(seconds, 86400)))
+                        }
+                        Err(e) => {
+                            error!("Unable to parse {} header: {:#}", X_RETRY_AFTER, e);
+                            None
+                        }
+                    }
+                });
+            if self.context.state.server_dictated_poll_interval != server_dictated_poll_interval {
+                self.context.state.server_dictated_poll_interval = server_dictated_poll_interval;
+                co.yield_(StateMachineEvent::ProtocolStateChange(self.context.state.clone())).await;
+                let mut storage = self.storage_ref.lock().await;
+                self.context.persist(&mut *storage).await;
+                storage.commit_or_log().await;
             }
-        });
-        if self.context.state.server_dictated_poll_interval != server_dictated_poll_interval {
-            self.context.state.server_dictated_poll_interval = server_dictated_poll_interval;
-            co.yield_(StateMachineEvent::ProtocolStateChange(self.context.state.clone())).await;
-            let mut storage = self.storage_ref.lock().await;
-            self.context.persist(&mut *storage).await;
-            storage.commit_or_log().await;
+        } else if parts.headers.contains_key(X_RETRY_AFTER) {
+            warn!("Ignoring {} header on non-HTTPS request", X_RETRY_AFTER);
         }
         if !parts.status.is_success() {
             // Convert HTTP failure responses into Errors.
@@ -2521,6 +2528,35 @@ mod tests {
             let storage = storage.lock().await;
             assert_eq!(storage.get_int(SERVER_DICTATED_POLL_INTERVAL).await, Some(1234000000));
             assert!(storage.committed());
+        });
+    }
+
+    #[test]
+    fn test_ignore_server_dictated_poll_interval_non_https() {
+        block_on(async {
+            let response = HttpResponse::builder()
+                .header(X_RETRY_AFTER, 1234)
+                .body(make_noupdate_httpresponse())
+                .unwrap();
+            let http = MockHttpRequest::new(response);
+            let storage = Rc::new(Mutex::new(MemStorage::new()));
+            let config = Config {
+                service_url: "http://example.com/".to_string(),
+                ..crate::configuration::test_support::config_generator()
+            };
+
+            let mut state_machine = StateMachineBuilder::new_stub()
+                .config(config)
+                .http(http)
+                .storage(Rc::clone(&storage))
+                .build()
+                .await;
+            state_machine.oneshot(RequestParams::default()).await.unwrap();
+
+            assert_eq!(state_machine.context.state.server_dictated_poll_interval, None);
+
+            let storage = storage.lock().await;
+            assert_eq!(storage.get_int(SERVER_DICTATED_POLL_INTERVAL).await, None);
         });
     }
 

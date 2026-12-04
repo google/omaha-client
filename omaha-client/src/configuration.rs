@@ -66,7 +66,7 @@ pub mod test_support {
                 service_pack: "sp".to_string(),
                 arch: "test_arch".to_string(),
             },
-            service_url: "http://example.com/".to_string(),
+            service_url: "https://example.com/".to_string(),
             omaha_public_keys: Some(omaha_public_keys),
         }
     }

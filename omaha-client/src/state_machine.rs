@@ -993,11 +993,19 @@ where
                 }
             };
 
-            let ((install_result, mut app_install_results), ()) =
+            let ((install_result, app_install_results), ()) =
                 future::join(perform_install, yield_progress).await;
-            let no_apps_failed = app_install_results.iter().all(|result| {
-                matches!(result, AppInstallResult::Installed | AppInstallResult::Deferred)
-            });
+            if app_install_results.len() != apps_with_update.len() {
+                error!(
+                    "Installer returned {} app install results for {} apps with updates",
+                    app_install_results.len(),
+                    apps_with_update.len()
+                );
+            }
+            let no_apps_failed = app_install_results.len() >= apps_with_update.len()
+                && app_install_results.iter().take(apps_with_update.len()).all(|result| {
+                    matches!(result, AppInstallResult::Installed | AppInstallResult::Deferred)
+                });
             let update_finish_time = self.time_source.now_in_walltime();
             let install_duration = match update_finish_time.duration_since(update_start_time) {
                 Ok(duration) => {
@@ -1019,22 +1027,20 @@ where
             let mut request_builder = RequestBuilder::new(&config, &request_params);
             let mut events = vec![];
             let mut installed_apps = vec![];
-            for (response_app, app_install_result) in
-                apps_with_update.iter().zip(&app_install_results)
-            {
+            for (i, response_app) in apps_with_update.iter().enumerate() {
                 match apps.iter().find(|app| app.id == response_app.id) {
                     Some(app) => {
-                        let event = match app_install_result {
-                            AppInstallResult::Installed => {
+                        let event = match app_install_results.get(i) {
+                            Some(AppInstallResult::Installed) => {
                                 installed_apps.push(app);
                                 Event::success(EventType::UpdateDownloadFinished)
                             }
-                            AppInstallResult::Deferred => Event {
+                            Some(AppInstallResult::Deferred) => Event {
                                 event_type: EventType::UpdateComplete,
                                 event_result: EventResult::UpdateDeferred,
                                 ..Event::default()
                             },
-                            AppInstallResult::Failed(_) => {
+                            Some(AppInstallResult::Failed(_)) | None => {
                                 Event::error(EventErrorCode::Installation)
                             }
                         };
@@ -1080,6 +1086,7 @@ where
 
             let mut errors = vec![];
             let daystart = response.daystart;
+            let mut app_install_results = app_install_results.into_iter();
             let app_responses = response
                 .apps
                 .into_iter()
@@ -1089,15 +1096,16 @@ where
                     user_counting: daystart.clone().into(),
                     result: match app.update_check {
                         Some(UpdateCheck { status: OmahaStatus::Ok, .. }) => {
-                            match app_install_results.remove(0) {
-                                AppInstallResult::Installed => update_check::Action::Updated,
-                                AppInstallResult::Deferred => {
+                            match app_install_results.next() {
+                                Some(AppInstallResult::Installed) => update_check::Action::Updated,
+                                Some(AppInstallResult::Deferred) => {
                                     update_check::Action::DeferredByPolicy
                                 }
-                                AppInstallResult::Failed(e) => {
+                                Some(AppInstallResult::Failed(e)) => {
                                     errors.push(e);
                                     update_check::Action::InstallPlanExecutionError
                                 }
+                                None => update_check::Action::InstallPlanExecutionError,
                             }
                         }
                         _ => update_check::Action::NoUpdate,
@@ -1105,7 +1113,7 @@ where
                 })
                 .collect();
 
-            if !errors.is_empty() {
+            if !no_apps_failed {
                 for e in errors {
                     co.yield_(StateMachineEvent::InstallerError(Some(Box::new(e)))).await;
                 }
@@ -1865,6 +1873,122 @@ mod tests {
             request_builder = request_builder
                 .add_event(&apps[2], event2)
                 .add_event(&apps[0], event1)
+                .session_id(GUID::from_u128(0))
+                .request_id(GUID::from_u128(3));
+            assert_request(&state_machine.http, request_builder).await;
+        });
+    }
+
+    #[test]
+    fn test_fewer_app_install_results_than_apps_with_update() {
+        block_on(async {
+            let response = json!({"response":{
+              "server": "prod",
+              "protocol": "3.0",
+              "app": [{
+                "appid": "appid_1",
+                "status": "ok",
+                "updatecheck": {
+                  "status": "ok",
+                  "manifest": {
+                      "version": "1.2.3.4",
+                      "actions": { "action": [] },
+                      "packages": { "package": [] },
+                  }
+                }
+              },{
+                "appid": "appid_2",
+                "status": "ok",
+                "updatecheck": {
+                  "status": "ok",
+                  "manifest": {
+                      "version": "5.6.7.8",
+                      "actions": { "action": [] },
+                      "packages": { "package": [] },
+                  }
+                }
+              }],
+            }});
+            let response = serde_json::to_vec(&response).unwrap();
+            let mut http = MockHttpRequest::new(HttpResponse::new(response));
+            http.add_response(HttpResponse::new(vec![]));
+            let app_set = Rc::new(Mutex::new(VecAppSet::new(vec![
+                App::builder().id("appid_1").version([1, 2, 3, 3]).build(),
+                App::builder().id("appid_2").version([5, 6, 7, 7]).build(),
+            ])));
+
+            // StubInstaller only returns a single AppInstallResult regardless of app count.
+            let mut state_machine = StateMachineBuilder::new_stub()
+                .app_set(Rc::clone(&app_set))
+                .http(http)
+                .metrics_reporter(MockMetricsReporter::new())
+                .build()
+                .await;
+
+            let apps = app_set.lock().await.get_apps();
+            let mut states = vec![];
+            let (response, reboot_after_update) = {
+                let apps_for_check = apps.clone();
+                let sm = &mut state_machine;
+                let stream = async_generator::generate(|mut co| async move {
+                    sm.perform_update_check(RequestParams::default(), apps_for_check, &mut co).await
+                });
+                let mut stream = std::pin::pin!(stream);
+                loop {
+                    match stream.next().await.unwrap() {
+                        async_generator::GeneratorState::Yielded(
+                            StateMachineEvent::StateChange(state),
+                        ) => states.push(state),
+                        async_generator::GeneratorState::Yielded(_) => {}
+                        async_generator::GeneratorState::Complete(res) => break res.unwrap(),
+                    }
+                }
+            };
+
+            assert_eq!(response.app_responses[0].app_id, "appid_1");
+            assert_eq!(response.app_responses[0].result, Action::Updated);
+            assert_eq!(response.app_responses[1].app_id, "appid_2");
+            assert_eq!(response.app_responses[1].result, Action::InstallPlanExecutionError);
+            assert_matches!(reboot_after_update, RebootAfterUpdate::NotNeeded);
+            assert_eq!(states.last(), Some(&State::InstallationError));
+            assert!(
+                state_machine
+                    .metrics_reporter
+                    .metrics
+                    .iter()
+                    .any(|m| matches!(m, Metrics::FailedUpdateDuration(_)))
+            );
+
+            let request_params = RequestParams::default();
+            let mut request_builder = RequestBuilder::new(&state_machine.config, &request_params);
+            let event = Event {
+                previous_version: Some("1.2.3.3".to_string()),
+                next_version: Some("1.2.3.4".to_string()),
+                download_time_ms: Some(0),
+                ..Event::success(EventType::UpdateComplete)
+            };
+            request_builder = request_builder
+                .add_event(&apps[0], event)
+                .session_id(GUID::from_u128(0))
+                .request_id(GUID::from_u128(4));
+            assert_request(&state_machine.http, request_builder).await;
+
+            let mut request_builder = RequestBuilder::new(&state_machine.config, &request_params);
+            let event1 = Event {
+                previous_version: Some("1.2.3.3".to_string()),
+                next_version: Some("1.2.3.4".to_string()),
+                download_time_ms: Some(0),
+                ..Event::success(EventType::UpdateDownloadFinished)
+            };
+            let event2 = Event {
+                previous_version: Some("5.6.7.7".to_string()),
+                next_version: Some("5.6.7.8".to_string()),
+                download_time_ms: Some(0),
+                ..Event::error(EventErrorCode::Installation)
+            };
+            request_builder = request_builder
+                .add_event(&apps[0], event1)
+                .add_event(&apps[1], event2)
                 .session_id(GUID::from_u128(0))
                 .request_id(GUID::from_u128(3));
             assert_request(&state_machine.http, request_builder).await;

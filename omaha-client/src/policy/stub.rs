@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn test_update_can_start() {
-        let result = StubPolicy::update_can_start(&(), &StubPlan);
+        let result = StubPolicy::update_can_start(&(), &StubPlan::default());
         assert_eq!(result, UpdateDecision::Ok);
     }
 }

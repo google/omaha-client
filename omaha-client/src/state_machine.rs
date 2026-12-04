@@ -1917,32 +1917,44 @@ mod tests {
                 App::builder().id("appid_2").version([5, 6, 7, 7]).build(),
             ])));
 
-            // StubInstaller only returns a single AppInstallResult regardless of app count.
+            let (send_install, mut recv_install) = mpsc::channel(0);
+
             let mut state_machine = StateMachineBuilder::new_stub()
                 .app_set(Rc::clone(&app_set))
                 .http(http)
+                .installer(BlockingInstaller { on_install: send_install, on_reboot: None })
                 .metrics_reporter(MockMetricsReporter::new())
                 .build()
                 .await;
+
+            let recv_install_fut = async move {
+                let unblock_install = recv_install.next().await.unwrap();
+                // Return only 1 result for 2 apps with available updates.
+                unblock_install.send(vec![AppInstallResult::Installed]).unwrap();
+            };
 
             let apps = app_set.lock().await.get_apps();
             let mut states = vec![];
             let (response, reboot_after_update) = {
                 let apps_for_check = apps.clone();
                 let sm = &mut state_machine;
-                let stream = async_generator::generate(|mut co| async move {
-                    sm.perform_update_check(RequestParams::default(), apps_for_check, &mut co).await
-                });
-                let mut stream = std::pin::pin!(stream);
-                loop {
-                    match stream.next().await.unwrap() {
-                        async_generator::GeneratorState::Yielded(
-                            StateMachineEvent::StateChange(state),
-                        ) => states.push(state),
-                        async_generator::GeneratorState::Yielded(_) => {}
-                        async_generator::GeneratorState::Complete(res) => break res.unwrap(),
+                let perform_fut = async {
+                    let stream = async_generator::generate(|mut co| async move {
+                        sm.perform_update_check(RequestParams::default(), apps_for_check, &mut co)
+                            .await
+                    });
+                    let mut stream = std::pin::pin!(stream);
+                    loop {
+                        match stream.next().await.unwrap() {
+                            async_generator::GeneratorState::Yielded(
+                                StateMachineEvent::StateChange(state),
+                            ) => states.push(state),
+                            async_generator::GeneratorState::Yielded(_) => {}
+                            async_generator::GeneratorState::Complete(res) => break res.unwrap(),
+                        }
                     }
-                }
+                };
+                future::join(perform_fut, recv_install_fut).await.0
             };
 
             assert_eq!(response.app_responses[0].app_id, "appid_1");
@@ -2991,7 +3003,7 @@ mod tests {
             _response_bytes: Vec<u8>,
             _ecdsa_signature: Option<Vec<u8>>,
         ) -> LocalBoxFuture<'a, Result<Self::InstallPlan, Self::Error>> {
-            future::ready(Ok(StubPlan)).boxed_local()
+            future::ready(Ok(StubPlan::default())).boxed_local()
         }
     }
 
@@ -3822,7 +3834,7 @@ mod tests {
             _response_bytes: Vec<u8>,
             _ecdsa_signature: Option<Vec<u8>>,
         ) -> LocalBoxFuture<'a, Result<Self::InstallPlan, Self::Error>> {
-            future::ready(Ok(StubPlan)).boxed_local()
+            future::ready(Ok(StubPlan::default())).boxed_local()
         }
     }
 

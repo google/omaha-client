@@ -8,7 +8,9 @@
 
 use super::*;
 use crate::{
-    cup_ecdsa::RequestMetadata, protocol::response::Response, request_builder::RequestParams,
+    cup_ecdsa::RequestMetadata,
+    protocol::response::{OmahaStatus, Response, UpdateCheck},
+    request_builder::RequestParams,
 };
 use futures::future::LocalBoxFuture;
 use futures::prelude::*;
@@ -26,7 +28,10 @@ pub enum StubInstallErrors {
 
 /// A stub implementation of the Install Plan.
 ///
-pub struct StubPlan;
+#[derive(Debug, Default)]
+pub struct StubPlan {
+    app_count: usize,
+}
 
 impl Plan for StubPlan {
     fn id(&self) -> String {
@@ -52,15 +57,19 @@ impl Installer for StubInstaller {
     /// indication via the Future.
     fn perform_install(
         &mut self,
-        _install_plan: &StubPlan,
+        install_plan: &StubPlan,
         _observer: Option<&dyn ProgressObserver>,
     ) -> LocalBoxFuture<'_, (Self::InstallResult, Vec<AppInstallResult<Self::Error>>)> {
-        if self.should_fail {
-            future::ready(((), vec![AppInstallResult::Failed(StubInstallErrors::Failed)]))
-                .boxed_local()
-        } else {
-            future::ready(((), vec![AppInstallResult::Installed])).boxed_local()
-        }
+        let results = (0..install_plan.app_count)
+            .map(|_| {
+                if self.should_fail {
+                    AppInstallResult::Failed(StubInstallErrors::Failed)
+                } else {
+                    AppInstallResult::Installed
+                }
+            })
+            .collect();
+        future::ready(((), results)).boxed_local()
     }
 
     fn perform_reboot(&mut self) -> LocalBoxFuture<'_, Result<(), anyhow::Error>> {
@@ -78,7 +87,64 @@ impl Installer for StubInstaller {
         if response.protocol_version != "3.0" {
             future::ready(Err(StubInstallErrors::Failed)).boxed_local()
         } else {
-            future::ready(Ok(StubPlan)).boxed_local()
+            let app_count = response
+                .apps
+                .iter()
+                .filter(|app| {
+                    matches!(app.update_check, Some(UpdateCheck { status: OmahaStatus::Ok, .. }))
+                })
+                .count();
+            future::ready(Ok(StubPlan { app_count })).boxed_local()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::response::App;
+    use assert_matches::assert_matches;
+    use futures::executor::block_on;
+
+    #[test]
+    fn test_stub_installer_matches_update_count() {
+        block_on(async {
+            let response = Response {
+                protocol_version: "3.0".to_string(),
+                apps: vec![
+                    App {
+                        update_check: Some(UpdateCheck::ok(["http://example.com/"])),
+                        ..App::default()
+                    },
+                    App { update_check: Some(UpdateCheck::no_update()), ..App::default() },
+                    App {
+                        update_check: Some(UpdateCheck::ok(["http://example.com/"])),
+                        ..App::default()
+                    },
+                ],
+                ..Response::default()
+            };
+
+            let mut installer = StubInstaller { should_fail: false };
+            let plan = installer
+                .try_create_install_plan(&RequestParams::default(), None, &response, vec![], None)
+                .await
+                .unwrap();
+            let ((), results) = installer.perform_install(&plan, None).await;
+            assert_matches!(
+                results.as_slice(),
+                [AppInstallResult::Installed, AppInstallResult::Installed]
+            );
+
+            let mut failing_installer = StubInstaller { should_fail: true };
+            let ((), results) = failing_installer.perform_install(&plan, None).await;
+            assert_matches!(
+                results.as_slice(),
+                [
+                    AppInstallResult::Failed(StubInstallErrors::Failed),
+                    AppInstallResult::Failed(StubInstallErrors::Failed),
+                ]
+            );
+        });
     }
 }

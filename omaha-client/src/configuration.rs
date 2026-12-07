@@ -6,7 +6,6 @@
 // This file may not be copied, modified, or distributed except according to
 // those terms.
 
-use crate::cup_ecdsa::PublicKeys;
 use crate::protocol::request::OS;
 use crate::version::Version;
 
@@ -33,30 +32,15 @@ pub struct Config {
 
     /// This is the address of the Omaha service that should be used.
     pub service_url: String,
-
-    /// These are the public keys to use when communicating with the Omaha server.
-    pub omaha_public_keys: Option<PublicKeys>,
 }
 
 #[cfg(test)]
 pub mod test_support {
 
     use super::*;
-    use crate::cup_ecdsa::{PublicKeyAndId, PublicKeyId, PublicKeys};
-    use p256::ecdsa::{SigningKey, VerifyingKey};
-    use p256::elliptic_curve::Generate as _;
 
     /// Handy generator for an updater configuration.  Used to reduce test boilerplate.
     pub fn config_generator() -> Config {
-        let signing_key = SigningKey::generate();
-        let omaha_public_keys = PublicKeys {
-            latest: PublicKeyAndId {
-                id: PublicKeyId::from(42),
-                key: VerifyingKey::from(&signing_key),
-            },
-            historical: vec![],
-        };
-
         Config {
             updater: Updater { name: "updater".to_string(), version: Version::from([1, 2, 3, 4]) },
             os: OS {
@@ -66,7 +50,6 @@ pub mod test_support {
                 arch: "test_arch".to_string(),
             },
             service_url: "https://example.com/".to_string(),
-            omaha_public_keys: Some(omaha_public_keys),
         }
     }
 }

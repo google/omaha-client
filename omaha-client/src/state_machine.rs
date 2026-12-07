@@ -37,7 +37,6 @@ use futures::{
 };
 use http::{Response as HttpResponse, response::Parts, uri::Scheme};
 use log::{error, info, warn};
-use p256::ecdsa::DerSignature;
 use std::{
     cmp::min,
     collections::HashMap,
@@ -887,7 +886,7 @@ where
                     request_metadata.as_ref(),
                     &response,
                     data,
-                    signature.map(|s| s.as_bytes().to_vec()),
+                    signature,
                 )
                 .await
             {
@@ -1262,13 +1261,12 @@ where
         &'a mut self,
         builder: &RequestBuilder<'a>,
         co: &mut async_generator::Yield<StateMachineEvent>,
-    ) -> Result<(Parts, Vec<u8>, Option<RequestMetadata>, Option<DerSignature>), OmahaRequestError>
-    {
+    ) -> Result<(Parts, Vec<u8>, Option<RequestMetadata>, Option<Vec<u8>>), OmahaRequestError> {
         let (request, request_metadata) = builder.build(self.cup_handler.as_ref())?;
         let is_https = request.uri().scheme() == Some(&Scheme::HTTPS);
         let response = Self::make_request(&mut self.http, request).await?;
 
-        let signature: Option<DerSignature> = if let (Some(handler), Some(metadata)) =
+        let signature: Option<Vec<u8>> = if let (Some(handler), Some(metadata)) =
             (self.cup_handler.as_ref(), &request_metadata)
         {
             let signature = handler

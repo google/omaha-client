@@ -82,7 +82,7 @@ impl Installer for StubInstaller {
         _request_metadata: Option<&'a RequestMetadata>,
         response: &'a Response,
         _response_bytes: Vec<u8>,
-        _ecdsa_signature: Option<Vec<u8>>,
+        _signature: Option<Vec<u8>>,
     ) -> LocalBoxFuture<'a, Result<Self::InstallPlan, Self::Error>> {
         if response.protocol_version != "3.0" {
             future::ready(Err(StubInstallErrors::Failed)).boxed_local()

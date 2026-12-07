@@ -10,11 +10,11 @@ use crate::http_uri_ext::HttpUriExt as _;
 use http::{Response, Uri};
 use hyper::header::ETAG;
 use p256::ecdsa::DerSignature;
-use p256::ecdsa::signature::Verifier as _;
 use rand::{Rng, rng};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256, digest};
-use std::{collections::HashMap, convert::TryInto, fmt, fmt::Debug};
+use signature::Verifier as _;
+use std::{collections::HashMap, fmt, fmt::Debug};
 
 const X_CUP_SERVER_PROOF: &str = "x-cup-server-proof";
 
@@ -47,7 +47,7 @@ pub enum CupVerificationError {
     #[error("specified public key ID not found in internal map.")]
     SpecifiedPublicKeyIdMissing,
     #[error("could not verify etag header's signature.")]
-    SignatureError(#[from] ecdsa::Error),
+    SignatureError(#[from] signature::Error),
 }
 
 /// Error returned when constructing an invalid [`PublicKeyId`].
@@ -267,7 +267,7 @@ pub trait Cupv2RequestHandler {
         request_metadata: &RequestMetadata,
         resp: &Response<Vec<u8>>,
         public_key_id: &PublicKeyId,
-    ) -> Result<DerSignature, CupVerificationError>;
+    ) -> Result<Vec<u8>, CupVerificationError>;
 }
 
 // General trait for something which can verify CUPv2 signatures.
@@ -276,7 +276,7 @@ pub trait Cupv2Verifier {
     /// signatures which are not hyper-aware.
     fn verify_response_with_signature(
         &self,
-        ecdsa_signature: &DerSignature,
+        signature: &[u8],
         request_body: &[u8],
         response_body: &[u8],
         public_key_id: &PublicKeyId,
@@ -338,7 +338,7 @@ impl Cupv2RequestHandler for StandardCupv2Handler {
         request_metadata: &RequestMetadata,
         resp: &Response<Vec<u8>>,
         public_key_id: &PublicKeyId,
-    ) -> Result<DerSignature, CupVerificationError> {
+    ) -> Result<Vec<u8>, CupVerificationError> {
         // Per
         // https://github.com/google/omaha/blob/master/doc/ClientUpdateProtocolEcdsa.md#top-level-description,
         //
@@ -367,10 +367,8 @@ impl Cupv2RequestHandler for StandardCupv2Handler {
             return Err(CupVerificationError::RequestHashMismatch);
         }
 
-        let signature = DerSignature::from_bytes(
-            &hex::decode(encoded_signature)
-                .map_err(|_| CupVerificationError::SignatureMalformed)?,
-        )?;
+        let signature =
+            hex::decode(encoded_signature).map_err(|_| CupVerificationError::SignatureMalformed)?;
 
         let () = self.verify_response_with_signature(
             &signature,
@@ -404,7 +402,7 @@ pub fn make_transaction_hash(
 impl Cupv2Verifier for StandardCupv2Handler {
     fn verify_response_with_signature(
         &self,
-        ecdsa_signature: &DerSignature,
+        signature: &[u8],
         request_body: &[u8],
         response_body: &[u8],
         public_key_id: &PublicKeyId,
@@ -417,13 +415,10 @@ impl Cupv2Verifier for StandardCupv2Handler {
             .parameters_by_id
             .get(public_key_id)
             .ok_or(CupVerificationError::SpecifiedPublicKeyIdMissing)?;
-        // Since we pass DerSignature by reference, and it doesn't implement
-        // clone, we must reconstitute it into bytes and then back into
-        // der::Signature,
-        let der_signature: ecdsa::der::Signature<p256::NistP256> =
-            ecdsa_signature.as_ref().try_into()?;
-        // and then into Signature for verification.
-        let signature: ecdsa::Signature<p256::NistP256> = der_signature.try_into()?;
+        let der_signature = DerSignature::from_bytes(signature)
+            .map_err(|_| CupVerificationError::SignatureMalformed)?;
+        let signature: ecdsa::Signature<p256::NistP256> =
+            der_signature.try_into().map_err(|_| CupVerificationError::SignatureMalformed)?;
         Ok(public_key.verify(&transaction_hash, &signature)?)
     }
 }
@@ -594,15 +589,8 @@ pub mod test_support {
             request_metadata: &RequestMetadata,
             resp: &Response<Vec<u8>>,
             public_key_id: &PublicKeyId,
-        ) -> Result<DerSignature, CupVerificationError> {
-            use p256::elliptic_curve::Generate as _;
-            let signing_key = SigningKey::generate();
-            let signature = DerSignature::from_bytes(&make_expected_signature_for_test(
-                &signing_key,
-                request_metadata,
-                resp.body(),
-            ))
-            .unwrap();
+        ) -> Result<Vec<u8>, CupVerificationError> {
+            let signature = vec![];
             let () = self.verify_response_with_signature(
                 &signature,
                 &request_metadata.request_body,
@@ -617,7 +605,7 @@ pub mod test_support {
     impl Cupv2Verifier for MockCupv2Handler {
         fn verify_response_with_signature(
             &self,
-            _ecdsa_signature: &DerSignature,
+            _signature: &[u8],
             _request_body: &[u8],
             _response_body: &[u8],
             _public_key_id: &PublicKeyId,
@@ -788,6 +776,12 @@ mod tests {
             response_body.as_bytes(),
         ));
 
+        let wrong_signature = hex::encode(test_support::make_expected_signature_for_test(
+            &priv_key,
+            &expected_request_metadata,
+            b"wrong",
+        ));
+
         for (etag, public_key_id, expected_err) in [
             // This etag doesn't even have the form foo:bar.
             ("bar", &correct_public_key_id, Some(CupVerificationError::EtagMalformed)),
@@ -806,12 +800,17 @@ mod tests {
                 &correct_public_key_id,
                 Some(CupVerificationError::SignatureMalformed),
             ),
-            // The hash is the right length and the right value.
-            // But the signature decodes to the wrong value.
+            // Valid hex, but not a valid DER signature encoding.
             (
                 &format!("{}:{}", hex::encode([1; 64]), expected_hash_hex),
                 &correct_public_key_id,
-                Some(CupVerificationError::SignatureError(ecdsa::Error::new())),
+                Some(CupVerificationError::SignatureMalformed),
+            ),
+            // Valid DER signature encoding, but signed over a different body.
+            (
+                &format!("{wrong_signature}:{expected_hash_hex}"),
+                &correct_public_key_id,
+                Some(CupVerificationError::SignatureError(signature::Error::new())),
             ),
             // Wrong public key ID.
             (

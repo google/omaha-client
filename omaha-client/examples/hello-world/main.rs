@@ -86,13 +86,11 @@ async fn main_inner() -> Result<(), Error> {
             arch: "aarch64".to_string(),
         },
         service_url: args.url,
-        omaha_public_keys: None,
     };
 
     // The cup handler is required for the state machine, but does not require explicit
     // initialization, the standard handler will do just fine.
-    let cup_handler: Option<StandardCupv2Handler> =
-        platform_config.omaha_public_keys.as_ref().map(StandardCupv2Handler::new);
+    let cup_handler: Option<StandardCupv2Handler> = None;
 
     // Example app and app_set we use for this hello world program.
     // The following app corresponds to the system image for the Nest Hub 1st gen ("Astro")

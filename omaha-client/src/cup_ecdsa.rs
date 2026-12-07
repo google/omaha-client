@@ -16,6 +16,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256, digest};
 use std::{collections::HashMap, convert::TryInto, fmt, fmt::Debug};
 
+const X_CUP_SERVER_PROOF: &str = "x-cup-server-proof";
+
 /// Error enum listing different kinds of CUPv2 decoration errors.
 #[derive(Debug, thiserror::Error)]
 pub enum CupDecorationError {
@@ -164,8 +166,9 @@ pub trait Cupv2RequestHandler {
         request: &mut impl CupRequest,
     ) -> Result<RequestMetadata, CupDecorationError>;
 
-    /// Examines an incoming client request with an ETag HTTP Header. Returns an
-    /// error if the response is not authentic.
+    /// Examines an incoming server response with a CUP proof header
+    /// (`X-Cup-Server-Proof` or `ETag`). Returns an error if the response is
+    /// not authentic.
     fn verify_response(
         &self,
         request_metadata: &RequestMetadata,
@@ -258,13 +261,7 @@ impl Cupv2RequestHandler for StandardCupv2Handler {
         // recognizes that the request has been tampered in transit, and rejects
         // the exchange.
 
-        let etag_header = resp
-            .headers()
-            .get(ETAG)
-            .ok_or(CupVerificationError::EtagHeaderMissing)?
-            .to_str()
-            .map_err(CupVerificationError::EtagNotString)
-            .map(parse_etag)?;
+        let etag_header = extract_server_proof(resp.headers())?;
 
         let (encoded_signature, hex_hash): (&str, &str) =
             etag_header.split_once(':').ok_or(CupVerificationError::EtagMalformed)?;
@@ -336,6 +333,26 @@ impl Cupv2Verifier for StandardCupv2Handler {
         let signature: ecdsa::Signature<p256::NistP256> = der_signature.try_into()?;
         Ok(public_key.verify(&transaction_hash, &signature)?)
     }
+}
+
+// Prefer X-Cup-Server-Proof over a weak ETag, then a strong ETag.
+// See https://chromium.googlesource.com/chromium/src.git/+/master/docs/updater/cup.md#http-implementation
+fn extract_server_proof(headers: &http::HeaderMap) -> Result<&str, CupVerificationError> {
+    if let Some(proof) = headers.get(X_CUP_SERVER_PROOF) {
+        let s = proof.to_str().map_err(CupVerificationError::EtagNotString)?;
+        if !s.is_empty() {
+            return Ok(s);
+        }
+    }
+    let mut first_etag = None;
+    for value in headers.get_all(ETAG) {
+        let s = value.to_str().map_err(CupVerificationError::EtagNotString)?;
+        if let Some(inner) = s.strip_prefix("W/\"").and_then(|s| s.strip_suffix('\"')) {
+            return Ok(inner);
+        }
+        first_etag.get_or_insert(s);
+    }
+    first_etag.map(parse_etag).ok_or(CupVerificationError::EtagHeaderMissing)
 }
 
 fn parse_etag(etag: &str) -> &str {
@@ -851,5 +868,21 @@ mod tests {
             //
             assert_eq!(parse_etag(v), v);
         }
+    }
+
+    #[test]
+    fn test_extract_server_proof_precedence() {
+        let mut headers = http::HeaderMap::new();
+        headers.append(ETAG, "\"strong\"".parse().unwrap());
+        assert_eq!(extract_server_proof(&headers).unwrap(), "strong");
+
+        headers.append(ETAG, "W/\"weak\"".parse().unwrap());
+        assert_eq!(extract_server_proof(&headers).unwrap(), "weak");
+
+        headers.insert(X_CUP_SERVER_PROOF, "".parse().unwrap());
+        assert_eq!(extract_server_proof(&headers).unwrap(), "weak");
+
+        headers.insert(X_CUP_SERVER_PROOF, "proof".parse().unwrap());
+        assert_eq!(extract_server_proof(&headers).unwrap(), "proof");
     }
 }

@@ -9,7 +9,7 @@
 use super::*;
 use crate::{
     configuration::test_support::config_generator,
-    cup_ecdsa::{StandardCupv2Handler, test_support::make_cup_handler_for_test},
+    cup_ecdsa::test_support::{MockCupv2Handler, make_cup_handler_for_test},
     protocol::{
         Cohort,
         request::{EventErrorCode, EventResult, EventType},
@@ -116,7 +116,7 @@ fn test_updates_disabled_request() {
     )
     .session_id(GUID::from_u128(1))
     .request_id(GUID::from_u128(2))
-    .build_intermediate(None::<&StandardCupv2Handler>)
+    .build_intermediate(None::<&MockCupv2Handler>)
     .unwrap();
 
     // Assert that all the request fields are accurate (this is in their order of declaration)
@@ -177,7 +177,7 @@ fn test_same_version_update_request() {
             .cohort(Cohort::new("some-channel"))
             .build(),
     )
-    .build_intermediate(None::<&StandardCupv2Handler>)
+    .build_intermediate(None::<&MockCupv2Handler>)
     .unwrap();
 
     let request = intermediate.body.request;
@@ -219,7 +219,7 @@ fn test_app_includes_extras() {
             .extra_fields([("key".to_string(), "value".to_string())])
             .build(),
     )
-    .build_intermediate(None::<&StandardCupv2Handler>)
+    .build_intermediate(None::<&MockCupv2Handler>)
     .unwrap();
     let request = intermediate.body.request;
 
@@ -320,7 +320,7 @@ fn test_simple_ping() {
             .user_counting(UserCounting::ClientRegulatedByDate(Some(34)))
             .build(),
     )
-    .build_intermediate(None::<&StandardCupv2Handler>)
+    .build_intermediate(None::<&MockCupv2Handler>)
     .unwrap();
 
     // Validate that the App was added, with it's cohort
@@ -366,7 +366,7 @@ fn test_simple_event() {
             ..Event::default()
         },
     )
-    .build_intermediate(None::<&StandardCupv2Handler>)
+    .build_intermediate(None::<&MockCupv2Handler>)
     .unwrap();
 
     let request = http_request.body.request;
@@ -417,7 +417,7 @@ fn test_multiple_events() {
             ..Event::default()
         },
     )
-    .build_intermediate(None::<&StandardCupv2Handler>)
+    .build_intermediate(None::<&MockCupv2Handler>)
     .unwrap();
 
     let request = http_request.body.request;
@@ -473,7 +473,7 @@ fn test_ping_added_to_first_app_update_entry() {
     .add_update_check(&app_1)
     .add_update_check(&app_2)
     .add_ping(&app_1)
-    .build_intermediate(None::<&StandardCupv2Handler>)
+    .build_intermediate(None::<&MockCupv2Handler>)
     .unwrap();
     let request = http_request.body.request;
 
@@ -530,7 +530,7 @@ fn test_ping_added_to_second_app_update_entry() {
     .add_ping(&app_2);
 
     let (http_request, _request_metadata) =
-        builder.build_intermediate(None::<&StandardCupv2Handler>).unwrap();
+        builder.build_intermediate(None::<&MockCupv2Handler>).unwrap();
     let request = http_request.body.request;
 
     // Validate that the resultant request is correct.
@@ -591,7 +591,7 @@ fn test_event_added_to_first_app_update_entry() {
             ..Event::default()
         },
     )
-    .build_intermediate(None::<&StandardCupv2Handler>)
+    .build_intermediate(None::<&MockCupv2Handler>)
     .unwrap();
 
     let request = http_request.body.request;
@@ -655,7 +655,7 @@ fn test_event_added_to_second_app_update_entry() {
     );
 
     let (http_request, _request_metadata) =
-        builder.build_intermediate(None::<&StandardCupv2Handler>).unwrap();
+        builder.build_intermediate(None::<&MockCupv2Handler>).unwrap();
     let request = http_request.body.request;
 
     // There should only be the two entries.

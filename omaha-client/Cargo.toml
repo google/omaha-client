@@ -17,11 +17,15 @@ readme = "README.md"
 
 exclude = [".*"]
 
+[features]
+default = ["ecdsa"]
+ecdsa = ["dep:ecdsa", "dep:elliptic-curve", "dep:p256", "dep:pkcs8"]
+
 [dependencies]
 anyhow = "1.0"
 chrono = "0.4"
-ecdsa =  { version = "0.17", features = ["pem"] }
-elliptic-curve = "0.14"
+ecdsa = { version = "0.17", features = ["pem"], optional = true }
+elliptic-curve = { version = "0.14", optional = true }
 futures = "0.3"
 hex = "0.4"
 http = "1"
@@ -31,8 +35,8 @@ hyper = "1"
 bytes = "1"
 itertools = "0.14"
 log = "0.4"
-p256 = "0.14"
-pkcs8 = { version = "0.11", features = ["pem"] }
+p256 = { version = "0.14", optional = true }
+pkcs8 = { version = "0.11", features = ["pem"], optional = true }
 pretty_assertions = "1.2.1"
 rand = { version = "0.9", default-features = false, features = ["thread_rng"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -52,3 +56,8 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["rustls
 hyper-util = { version = "0.1", features = ["http1"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 url = "2"
+
+[[example]]
+name = "hello-world"
+path = "examples/hello-world/main.rs"
+required-features = ["ecdsa"]

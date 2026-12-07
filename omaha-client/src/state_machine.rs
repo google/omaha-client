@@ -1484,7 +1484,7 @@ mod tests {
             App, CheckOptions, PersistedApp, ProtocolState, UpdateCheckSchedule, UserCounting,
         },
         configuration::Updater,
-        cup_ecdsa::test_support::{MockCupv2Handler, make_cup_handler_for_test},
+        cup_ecdsa::test_support::MockCupv2Handler,
         http_request::mock::MockHttpRequest,
         installer::{
             ProgressObserver,
@@ -1554,7 +1554,7 @@ mod tests {
     // Assert that the last request made to |http| is equal to the request built by
     // |request_builder|.
     async fn assert_request<'a>(http: &MockHttpRequest, request_builder: RequestBuilder<'a>) {
-        let cup_handler = make_cup_handler_for_test();
+        let cup_handler = MockCupv2Handler::new();
         let (request, _request_metadata) = request_builder.build(Some(&cup_handler)).unwrap();
         let body = http_request::to_bytes(request).await.unwrap();
         // Compare string instead of Vec<u8> for easier debugging.

@@ -44,6 +44,9 @@ jobs:
     - name: Test
       run: cargo test --verbose
 
+    - name: Test omaha_client without default features
+      run: cargo test --verbose -p omaha_client --no-default-features
+
     - name: Test with Tokio
       run: cargo test --verbose --features tokio
 

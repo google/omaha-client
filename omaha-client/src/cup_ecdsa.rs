@@ -13,8 +13,8 @@ use p256::ecdsa::DerSignature;
 use rand::{Rng, rng};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256, digest};
-use signature::Verifier as _;
-use std::{collections::HashMap, fmt, fmt::Debug};
+pub use signature;
+use std::{collections::HashMap, fmt, fmt::Debug, marker::PhantomData};
 
 const X_CUP_SERVER_PROOF: &str = "x-cup-server-proof";
 
@@ -146,9 +146,59 @@ impl TryFrom<PublicKeyIdRepr> for PublicKeyId {
         }
     }
 }
-pub type PublicKey = p256::ecdsa::VerifyingKey;
+/// P-256 verifying key wrapper that encodes as SPKI PEM with serde and
+/// verifies DER-encoded ECDSA signatures.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EcdsaPublicKey(pub p256::ecdsa::VerifyingKey);
 
-fn from_pem<'de, D>(deserializer: D) -> Result<PublicKey, D::Error>
+pub type PublicKey = EcdsaPublicKey;
+pub type EcdsaCupv2Handler = StandardCupv2Handler<EcdsaPublicKey, DerSignature>;
+
+impl From<p256::ecdsa::VerifyingKey> for EcdsaPublicKey {
+    fn from(key: p256::ecdsa::VerifyingKey) -> Self {
+        Self(key)
+    }
+}
+
+impl From<EcdsaPublicKey> for p256::ecdsa::VerifyingKey {
+    fn from(key: EcdsaPublicKey) -> Self {
+        key.0
+    }
+}
+
+impl std::str::FromStr for EcdsaPublicKey {
+    type Err = <p256::ecdsa::VerifyingKey as std::str::FromStr>::Err;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse().map(Self)
+    }
+}
+
+impl<'de> Deserialize<'de> for EcdsaPublicKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        from_pem(deserializer).map(Self)
+    }
+}
+
+impl Serialize for EcdsaPublicKey {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        to_pem(&self.0, serializer)
+    }
+}
+
+impl signature::Verifier<DerSignature> for EcdsaPublicKey {
+    fn verify(&self, msg: &[u8], signature: &DerSignature) -> Result<(), signature::Error> {
+        self.0.verify(msg, signature)
+    }
+}
+
+fn from_pem<'de, D>(deserializer: D) -> Result<p256::ecdsa::VerifyingKey, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -157,7 +207,7 @@ where
     s.parse().map_err(de::Error::custom)
 }
 
-fn to_pem<S>(public_key: &PublicKey, serializer: S) -> Result<S::Ok, S::Error>
+fn to_pem<S>(public_key: &p256::ecdsa::VerifyingKey, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -171,18 +221,17 @@ where
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PublicKeyAndId {
-    #[serde(deserialize_with = "from_pem", serialize_with = "to_pem")]
-    pub key: PublicKey,
+pub struct PublicKeyAndId<V> {
+    pub key: V,
     pub id: PublicKeyId,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PublicKeys {
+pub struct PublicKeys<V> {
     /// The latest public key will be used when decorating requests.
-    pub latest: PublicKeyAndId,
+    pub latest: PublicKeyAndId<V>,
     /// Historical public keys and IDs. May be empty.
-    pub historical: Vec<PublicKeyAndId>,
+    pub historical: Vec<PublicKeyAndId<V>>,
 }
 
 #[derive(PartialEq, Eq, Debug, Copy, Clone)]
@@ -288,29 +337,45 @@ pub trait Cupv2Handler: Cupv2RequestHandler + Cupv2Verifier {}
 
 impl<T> Cupv2Handler for T where T: Cupv2RequestHandler + Cupv2Verifier {}
 
-// Default Cupv2Handler.
-#[derive(Debug)]
-pub struct StandardCupv2Handler {
-    /// Device-wide map from public key ID# to public key. Should be ingested at
+// Default Cupv2Handler, generic over any `signature::Verifier`.
+pub struct StandardCupv2Handler<V, S> {
+    /// Device-wide map from public key ID to public key. Should be ingested at
     /// startup. This map should never be empty.
-    parameters_by_id: HashMap<PublicKeyId, PublicKey>,
+    parameters_by_id: HashMap<PublicKeyId, V>,
     latest_public_key_id: PublicKeyId,
+    _signature: PhantomData<fn(&S)>,
 }
 
-impl StandardCupv2Handler {
-    /// Constructor for the standard CUPv2 handler.
-    pub fn new(public_keys: &PublicKeys) -> Self {
-        Self {
-            parameters_by_id: std::iter::once(&public_keys.latest)
-                .chain(&public_keys.historical)
-                .map(|k| (k.id.clone(), k.key))
-                .collect(),
-            latest_public_key_id: public_keys.latest.id.clone(),
-        }
+impl<V: Debug, S> Debug for StandardCupv2Handler<V, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StandardCupv2Handler")
+            .field("parameters_by_id", &self.parameters_by_id)
+            .field("latest_public_key_id", &self.latest_public_key_id)
+            .finish()
     }
 }
 
-impl Cupv2RequestHandler for StandardCupv2Handler {
+impl<V, S> StandardCupv2Handler<V, S>
+where
+    V: signature::Verifier<S>,
+    S: for<'a> TryFrom<&'a [u8]>,
+{
+    /// Constructor for the standard CUPv2 handler.
+    pub fn new(public_keys: PublicKeys<V>) -> Self {
+        let latest_public_key_id = public_keys.latest.id.clone();
+        let parameters_by_id = std::iter::once(public_keys.latest)
+            .chain(public_keys.historical)
+            .map(|k| (k.id, k.key))
+            .collect();
+        Self { parameters_by_id, latest_public_key_id, _signature: PhantomData }
+    }
+}
+
+impl<V, S> Cupv2RequestHandler for StandardCupv2Handler<V, S>
+where
+    V: signature::Verifier<S>,
+    S: for<'a> TryFrom<&'a [u8]>,
+{
     fn decorate_request(
         &self,
         request: &mut impl CupRequest,
@@ -399,7 +464,11 @@ pub fn make_transaction_hash(
     hasher.finalize()
 }
 
-impl Cupv2Verifier for StandardCupv2Handler {
+impl<V, S> Cupv2Verifier for StandardCupv2Handler<V, S>
+where
+    V: signature::Verifier<S>,
+    S: for<'a> TryFrom<&'a [u8]>,
+{
     fn verify_response_with_signature(
         &self,
         signature: &[u8],
@@ -411,14 +480,12 @@ impl Cupv2Verifier for StandardCupv2Handler {
         let transaction_hash =
             make_transaction_hash(request_body, response_body, public_key_id, nonce);
 
-        let public_key: &PublicKey = self
+        let public_key = self
             .parameters_by_id
             .get(public_key_id)
             .ok_or(CupVerificationError::SpecifiedPublicKeyIdMissing)?;
-        let der_signature = DerSignature::from_bytes(signature)
-            .map_err(|_| CupVerificationError::SignatureMalformed)?;
-        let signature: ecdsa::Signature<p256::NistP256> =
-            der_signature.try_into().map_err(|_| CupVerificationError::SignatureMalformed)?;
+        let signature =
+            S::try_from(signature).map_err(|_| CupVerificationError::SignatureMalformed)?;
         Ok(public_key.verify(&transaction_hash, &signature)?)
     }
 }
@@ -491,14 +558,14 @@ pub mod test_support {
     pub fn make_public_keys_for_test(
         public_key_id: PublicKeyId,
         public_key: PublicKey,
-    ) -> PublicKeys {
+    ) -> PublicKeys<PublicKey> {
         PublicKeys {
             latest: PublicKeyAndId { id: public_key_id, key: public_key },
             historical: vec![],
         }
     }
 
-    pub fn make_default_public_keys_for_test() -> PublicKeys {
+    pub fn make_default_public_keys_for_test() -> PublicKeys<PublicKey> {
         let (_priv_key, public_key) = make_keys_for_test();
         make_public_keys_for_test(make_default_public_key_id_for_test(), public_key)
     }
@@ -512,11 +579,11 @@ pub mod test_support {
             "historical": []
         })
     }
-    pub fn make_cup_handler_for_test() -> StandardCupv2Handler {
+    pub fn make_cup_handler_for_test() -> EcdsaCupv2Handler {
         let (_signing_key, public_key) = make_keys_for_test();
         let public_keys =
             make_public_keys_for_test(make_default_public_key_id_for_test(), public_key);
-        StandardCupv2Handler::new(&public_keys)
+        StandardCupv2Handler::new(public_keys)
     }
 
     pub fn make_expected_signature_for_test(
@@ -651,7 +718,7 @@ mod tests {
         let public_key_id = PublicKeyId::from(42);
         let public_keys =
             test_support::make_public_keys_for_test(public_key_id.clone(), public_key);
-        let cup_handler = StandardCupv2Handler::new(&public_keys);
+        let cup_handler = EcdsaCupv2Handler::new(public_keys);
 
         let mut intermediate =
             test_support::make_standard_intermediate_for_test(Request::default());
@@ -680,7 +747,7 @@ mod tests {
         let public_key_id = PublicKeyId::from(42);
         let public_keys =
             test_support::make_public_keys_for_test(public_key_id.clone(), public_key);
-        let cup_handler = StandardCupv2Handler::new(&public_keys);
+        let cup_handler = EcdsaCupv2Handler::new(public_keys);
 
         let mut intermediate = Intermediate {
             uri: "http://[::1%eth0]".to_string(),
@@ -708,9 +775,10 @@ mod tests {
         let public_keys =
             test_support::make_public_keys_for_test(public_key_id.clone(), public_key);
 
+        let cup_handler = EcdsaCupv2Handler::new(public_keys);
+
         let mut intermediate =
             test_support::make_standard_intermediate_for_test(Request::default());
-        let cup_handler = StandardCupv2Handler::new(&public_keys);
         let request_metadata = cup_handler.decorate_request(&mut intermediate)?;
 
         // No .header(ETAG, <val>), which is a problem.
@@ -730,7 +798,7 @@ mod tests {
         let public_key_id = PublicKeyId::from(12345);
         let public_keys =
             test_support::make_public_keys_for_test(public_key_id.clone(), public_key);
-        let cup_handler = StandardCupv2Handler::new(&public_keys);
+        let cup_handler = EcdsaCupv2Handler::new(public_keys);
 
         let mut intermediate =
             test_support::make_standard_intermediate_for_test(Request::default());
@@ -757,7 +825,7 @@ mod tests {
 
         let public_keys =
             test_support::make_public_keys_for_test(correct_public_key_id.clone(), public_key);
-        let cup_handler = StandardCupv2Handler::new(&public_keys);
+        let cup_handler = EcdsaCupv2Handler::new(public_keys);
         let mut intermediate =
             test_support::make_standard_intermediate_for_test(Request::default());
         let request_metadata = cup_handler.decorate_request(&mut intermediate)?;
@@ -877,7 +945,7 @@ mod tests {
             latest: PublicKeyAndId { id: public_key_id_a.clone(), key: public_key_a },
             historical: vec![],
         };
-        let mut cup_handler = StandardCupv2Handler::new(&public_keys);
+        let mut cup_handler = EcdsaCupv2Handler::new(public_keys);
         let (request_metadata_a, response_a) =
             make_verify_response_arguments(&cup_handler, private_key_a, response_body_a)?;
         assert_matches!(
@@ -895,7 +963,7 @@ mod tests {
             latest: PublicKeyAndId { id: public_key_id_b.clone(), key: public_key_b },
             historical: vec![PublicKeyAndId { id: public_key_id_a.clone(), key: public_key_a }],
         };
-        cup_handler = StandardCupv2Handler::new(&public_keys);
+        cup_handler = EcdsaCupv2Handler::new(public_keys);
 
         let (request_metadata_b, response_b) =
             make_verify_response_arguments(&cup_handler, private_key_b, response_body_b)?;
@@ -934,13 +1002,14 @@ mod tests {
 
     #[test]
     fn test_deserialize_public_keys() {
-        let public_key_and_id: PublicKeyAndId = serde_json::from_value(serde_json::json!(
-            {
-                 "id": 123,
-                 "key": test_support::RAW_PUBLIC_KEY_FOR_TEST,
-            }
-        ))
-        .unwrap();
+        let public_key_and_id: PublicKeyAndId<PublicKey> =
+            serde_json::from_value(serde_json::json!(
+                {
+                     "id": 123,
+                     "key": test_support::RAW_PUBLIC_KEY_FOR_TEST,
+                }
+            ))
+            .unwrap();
 
         assert_eq!(public_key_and_id.key, test_support::make_default_public_key_for_test());
     }
@@ -951,7 +1020,8 @@ mod tests {
         // from_pem / to_pem results in the same struct.
         let public_keys = test_support::make_default_public_keys_for_test();
         let public_keys_serialized = serde_json::to_string(&public_keys).unwrap();
-        let public_keys_reconstituted = serde_json::from_str(&public_keys_serialized).unwrap();
+        let public_keys_reconstituted: PublicKeys<PublicKey> =
+            serde_json::from_str(&public_keys_serialized).unwrap();
         assert_eq!(public_keys, public_keys_reconstituted);
     }
 
@@ -1003,5 +1073,112 @@ mod tests {
         .unwrap();
         assert_eq!(i64_id, PublicKeyId::from(42));
         assert!(serde_json::from_str::<PublicKeyId>("-1").is_err());
+    }
+
+    #[test]
+    fn test_generic_verifier_with_prefixed_key_id() -> Result<(), anyhow::Error> {
+        struct TypedSig([u8; 32]);
+        impl TryFrom<&[u8]> for TypedSig {
+            type Error = signature::Error;
+            fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+                bytes.try_into().map(Self).map_err(|_| signature::Error::new())
+            }
+        }
+        struct FakeMlDsa;
+        impl signature::Verifier<TypedSig> for FakeMlDsa {
+            fn verify(&self, msg: &[u8], sig: &TypedSig) -> Result<(), signature::Error> {
+                (sig.0 == msg).then_some(()).ok_or_else(signature::Error::new)
+            }
+        }
+        struct FakeEcdsa;
+        impl signature::Verifier<Vec<u8>> for FakeEcdsa {
+            fn verify(&self, msg: &[u8], sig: &Vec<u8>) -> Result<(), signature::Error> {
+                (sig.as_slice().strip_prefix(b"\x30") == Some(msg))
+                    .then_some(())
+                    .ok_or_else(signature::Error::new)
+            }
+        }
+        enum MixedVerifier {
+            MlDsa(FakeMlDsa),
+            Ecdsa(FakeEcdsa),
+        }
+        impl signature::Verifier<Vec<u8>> for MixedVerifier {
+            fn verify(&self, msg: &[u8], sig: &Vec<u8>) -> Result<(), signature::Error> {
+                match self {
+                    Self::MlDsa(v) => v.verify(msg, &TypedSig::try_from(sig.as_slice())?),
+                    Self::Ecdsa(v) => v.verify(msg, sig),
+                }
+            }
+        }
+
+        let latest_id = PublicKeyId::new("ML-DSA-44-16")?;
+        let historical_id = PublicKeyId::from(15);
+
+        // Single-algorithm handler using a typed signature implementing TryFrom<&[u8]>.
+        let typed_handler = StandardCupv2Handler::new(PublicKeys {
+            latest: PublicKeyAndId { id: latest_id.clone(), key: FakeMlDsa },
+            historical: vec![],
+        });
+        // Mixed-algorithm handler dispatching across two distinct verifier types.
+        let mixed_handler = StandardCupv2Handler::new(PublicKeys {
+            latest: PublicKeyAndId { id: latest_id.clone(), key: MixedVerifier::MlDsa(FakeMlDsa) },
+            historical: vec![PublicKeyAndId {
+                id: historical_id.clone(),
+                key: MixedVerifier::Ecdsa(FakeEcdsa),
+            }],
+        });
+
+        let mut intermediate =
+            test_support::make_standard_intermediate_for_test(Request::default());
+        let metadata = typed_handler.decorate_request(&mut intermediate)?;
+        assert_eq!(metadata.public_key_id, latest_id);
+
+        let body = b"ok";
+        let sig = make_transaction_hash(&metadata.request_body, body, &latest_id, &metadata.nonce)
+            .to_vec();
+        let req_hash = hex::encode(Sha256::digest(&metadata.request_body));
+        let response = hyper::Response::builder()
+            .status(200)
+            .header(X_CUP_SERVER_PROOF, format!("{}:{req_hash}", hex::encode(&sig)))
+            .body(body.to_vec())?;
+
+        assert_eq!(typed_handler.verify_response(&metadata, &response, &latest_id)?, sig);
+        assert_eq!(mixed_handler.verify_response(&metadata, &response, &latest_id)?, sig);
+        assert_matches!(
+            typed_handler.verify_response_with_signature(
+                b"short",
+                &metadata.request_body,
+                body,
+                &latest_id,
+                &metadata.nonce,
+            ),
+            Err(CupVerificationError::SignatureMalformed)
+        );
+
+        let mut old_sig = vec![0x30];
+        old_sig.extend_from_slice(&make_transaction_hash(
+            &metadata.request_body,
+            body,
+            &historical_id,
+            &metadata.nonce,
+        ));
+        mixed_handler.verify_response_with_signature(
+            &old_sig,
+            &metadata.request_body,
+            body,
+            &historical_id,
+            &metadata.nonce,
+        )?;
+        assert_matches!(
+            mixed_handler.verify_response_with_signature(
+                &sig,
+                &metadata.request_body,
+                body,
+                &historical_id,
+                &metadata.nonce,
+            ),
+            Err(CupVerificationError::SignatureError(_))
+        );
+        Ok(())
     }
 }

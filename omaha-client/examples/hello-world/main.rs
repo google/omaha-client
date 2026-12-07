@@ -17,7 +17,7 @@ use {
     omaha_client::{
         common::App,
         configuration::{Config, Updater},
-        cup_ecdsa::StandardCupv2Handler,
+        cup_ecdsa::EcdsaCupv2Handler,
         protocol::{Cohort, request::OS},
         state_machine::StateMachineBuilder,
         time::StandardTimeSource,
@@ -88,9 +88,9 @@ async fn main_inner() -> Result<(), Error> {
         service_url: args.url,
     };
 
-    // The cup handler is required for the state machine, but does not require explicit
-    // initialization, the standard handler will do just fine.
-    let cup_handler: Option<StandardCupv2Handler> = None;
+    // CUP verification is optional; pass Some(EcdsaCupv2Handler::new(...)) (or
+    // StandardCupv2Handler with another `signature::Verifier`) to enable it.
+    let cup_handler: Option<EcdsaCupv2Handler> = None;
 
     // Example app and app_set we use for this hello world program.
     // The following app corresponds to the system image for the Nest Hub 1st gen ("Astro")

@@ -9,7 +9,10 @@
 use super::*;
 use crate::{
     configuration::test_support::config_generator,
-    cup_ecdsa::test_support::{MockCupv2Handler, make_cup_handler_for_test},
+    cup_ecdsa::{
+        PublicKeyAndId, PublicKeyId, PublicKeys, StandardCupv2Handler,
+        test_support::MockCupv2Handler,
+    },
     protocol::{
         Cohort,
         request::{EventErrorCode, EventResult, EventType},
@@ -20,6 +23,21 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 use url::Url;
 
+struct DummyVerifier;
+
+impl signature::Verifier<Vec<u8>> for DummyVerifier {
+    fn verify(&self, _: &[u8], _: &Vec<u8>) -> std::result::Result<(), signature::Error> {
+        Ok(())
+    }
+}
+
+fn make_dummy_cup_handler() -> StandardCupv2Handler<DummyVerifier, Vec<u8>> {
+    StandardCupv2Handler::new(PublicKeys {
+        latest: PublicKeyAndId { id: PublicKeyId::from(1), key: DummyVerifier },
+        historical: vec![],
+    })
+}
+
 /// Test that a simple request's fields are all correct:
 ///
 /// - All request fields are set properly from the Config
@@ -27,7 +45,7 @@ use url::Url;
 #[test]
 fn test_simple_request() {
     let config = config_generator();
-    let cup_handler = make_cup_handler_for_test();
+    let cup_handler = make_dummy_cup_handler();
 
     let (intermediate, _request_metadata) = RequestBuilder::new(
         &config,
@@ -237,7 +255,7 @@ fn test_app_includes_extras() {
 #[test]
 fn test_single_request() {
     let config = config_generator();
-    let cup_handler = make_cup_handler_for_test();
+    let cup_handler = make_dummy_cup_handler();
 
     let (http_request, _request_metadata) = RequestBuilder::new(
         &config,

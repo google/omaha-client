@@ -50,9 +50,102 @@ pub enum CupVerificationError {
     SignatureError(#[from] ecdsa::Error),
 }
 
-/// By convention, this is always the u64 hash of the public key
-/// value.
-pub type PublicKeyId = u64;
+/// Error returned when constructing an invalid [`PublicKeyId`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "public key ID must be non-empty and contain only ASCII unreserved URI characters ([A-Za-z0-9._~-])."
+)]
+pub struct InvalidPublicKeyId;
+
+/// Identifies a CUP public key (and algorithm for prefixed IDs such as
+/// `ML-DSA-44-<version>`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
+#[serde(try_from = "PublicKeyIdRepr")]
+pub struct PublicKeyId(String);
+
+impl PublicKeyId {
+    pub fn new(id: impl Into<String>) -> Result<Self, InvalidPublicKeyId> {
+        let id = id.into();
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+        {
+            return Err(InvalidPublicKeyId);
+        }
+        Ok(Self(id))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for PublicKeyId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PublicKeyId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::str::FromStr for PublicKeyId {
+    type Err = InvalidPublicKeyId;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+impl TryFrom<String> for PublicKeyId {
+    type Error = InvalidPublicKeyId;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<&str> for PublicKeyId {
+    type Error = InvalidPublicKeyId;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<u64> for PublicKeyId {
+    fn from(id: u64) -> Self {
+        Self(id.to_string())
+    }
+}
+
+impl Serialize for PublicKeyId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PublicKeyIdRepr {
+    Num(u64),
+    Str(String),
+}
+
+impl TryFrom<PublicKeyIdRepr> for PublicKeyId {
+    type Error = InvalidPublicKeyId;
+
+    fn try_from(repr: PublicKeyIdRepr) -> Result<Self, Self::Error> {
+        match repr {
+            PublicKeyIdRepr::Num(n) => Ok(Self::from(n)),
+            PublicKeyIdRepr::Str(s) => Self::new(s),
+        }
+    }
+}
 pub type PublicKey = p256::ecdsa::VerifyingKey;
 
 fn from_pem<'de, D>(deserializer: D) -> Result<PublicKey, D::Error>
@@ -173,7 +266,7 @@ pub trait Cupv2RequestHandler {
         &self,
         request_metadata: &RequestMetadata,
         resp: &Response<Vec<u8>>,
-        public_key_id: PublicKeyId,
+        public_key_id: &PublicKeyId,
     ) -> Result<DerSignature, CupVerificationError>;
 }
 
@@ -186,7 +279,7 @@ pub trait Cupv2Verifier {
         ecdsa_signature: &DerSignature,
         request_body: &[u8],
         response_body: &[u8],
-        public_key_id: PublicKeyId,
+        public_key_id: &PublicKeyId,
         nonce: &Nonce,
     ) -> Result<(), CupVerificationError>;
 }
@@ -210,9 +303,9 @@ impl StandardCupv2Handler {
         Self {
             parameters_by_id: std::iter::once(&public_keys.latest)
                 .chain(&public_keys.historical)
-                .map(|k| (k.id, k.key))
+                .map(|k| (k.id.clone(), k.key))
                 .collect(),
-            latest_public_key_id: public_keys.latest.id,
+            latest_public_key_id: public_keys.latest.id.clone(),
         }
     }
 }
@@ -225,11 +318,11 @@ impl Cupv2RequestHandler for StandardCupv2Handler {
         // Per
         // https://github.com/google/omaha/blob/master/doc/ClientUpdateProtocolEcdsa.md#top-level-description,
         //
-        // formatting will be similar to CUP -- namely: “cup2key=%d:%u” where
-        // the first parameter is the key pair id, and the second is the client
-        // freshness nonce.
+        // formatting is “cup2key=<key_id>:<nonce>” where the first parameter
+        // identifies the public key (and algorithm), and the second is the
+        // client freshness nonce.
 
-        let public_key_id: PublicKeyId = self.latest_public_key_id;
+        let public_key_id = self.latest_public_key_id.clone();
 
         let nonce = Nonce::new();
 
@@ -244,7 +337,7 @@ impl Cupv2RequestHandler for StandardCupv2Handler {
         &self,
         request_metadata: &RequestMetadata,
         resp: &Response<Vec<u8>>,
-        public_key_id: PublicKeyId,
+        public_key_id: &PublicKeyId,
     ) -> Result<DerSignature, CupVerificationError> {
         // Per
         // https://github.com/google/omaha/blob/master/doc/ClientUpdateProtocolEcdsa.md#top-level-description,
@@ -294,7 +387,7 @@ impl Cupv2RequestHandler for StandardCupv2Handler {
 pub fn make_transaction_hash(
     request_body: &[u8],
     response_body: &[u8],
-    public_key_id: PublicKeyId,
+    public_key_id: &PublicKeyId,
     nonce: &Nonce,
 ) -> digest::Output<Sha256> {
     let request_hash = Sha256::digest(request_body);
@@ -314,7 +407,7 @@ impl Cupv2Verifier for StandardCupv2Handler {
         ecdsa_signature: &DerSignature,
         request_body: &[u8],
         response_body: &[u8],
-        public_key_id: PublicKeyId,
+        public_key_id: &PublicKeyId,
         nonce: &Nonce,
     ) -> Result<(), CupVerificationError> {
         let transaction_hash =
@@ -322,7 +415,7 @@ impl Cupv2Verifier for StandardCupv2Handler {
 
         let public_key: &PublicKey = self
             .parameters_by_id
-            .get(&public_key_id)
+            .get(public_key_id)
             .ok_or(CupVerificationError::SpecifiedPublicKeyIdMissing)?;
         // Since we pass DerSignature by reference, and it doesn't implement
         // clone, we must reconstitute it into bytes and then back into
@@ -381,13 +474,13 @@ pub mod test_support {
         request_builder::Intermediate,
     };
     use p256::ecdsa::SigningKey;
-    use std::{convert::TryInto, str::FromStr};
+    use std::str::FromStr;
 
     pub const RAW_PRIVATE_KEY_FOR_TEST: &str = include_str!("testing_keys/test_private_key.pem");
     pub const RAW_PUBLIC_KEY_FOR_TEST: &str = include_str!("testing_keys/test_public_key.pem");
 
     pub fn make_default_public_key_id_for_test() -> PublicKeyId {
-        123456789.try_into().unwrap()
+        PublicKeyId::from(123456789)
     }
     pub fn make_default_private_key_for_test() -> SigningKey {
         SigningKey::from_str(RAW_PRIVATE_KEY_FOR_TEST).unwrap()
@@ -440,7 +533,7 @@ pub mod test_support {
         let transaction_hash = make_transaction_hash(
             &request_metadata.request_body,
             response_body,
-            request_metadata.public_key_id,
+            &request_metadata.public_key_id,
             &request_metadata.nonce,
         );
         let sig: ecdsa::Signature<p256::NistP256> = signing_key.sign(&transaction_hash);
@@ -490,7 +583,7 @@ pub mod test_support {
                 Some(e) => Err(e),
                 None => Ok(RequestMetadata {
                     request_body: vec![],
-                    public_key_id: 0.try_into().unwrap(),
+                    public_key_id: PublicKeyId::from(0),
                     nonce: [0u8; 32].into(),
                 }),
             }
@@ -500,7 +593,7 @@ pub mod test_support {
             &self,
             request_metadata: &RequestMetadata,
             resp: &Response<Vec<u8>>,
-            public_key_id: PublicKeyId,
+            public_key_id: &PublicKeyId,
         ) -> Result<DerSignature, CupVerificationError> {
             use p256::elliptic_curve::Generate as _;
             let signing_key = SigningKey::generate();
@@ -527,7 +620,7 @@ pub mod test_support {
             _ecdsa_signature: &DerSignature,
             _request_body: &[u8],
             _response_body: &[u8],
-            _public_key_id: PublicKeyId,
+            _public_key_id: &PublicKeyId,
             _nonce: &Nonce,
         ) -> Result<(), CupVerificationError> {
             match (self.verification_error)() {
@@ -567,8 +660,9 @@ mod tests {
     #[test]
     fn test_standard_cup_handler_decorate() -> Result<(), anyhow::Error> {
         let (_, public_key) = test_support::make_keys_for_test();
-        let public_key_id: PublicKeyId = 42.try_into()?;
-        let public_keys = test_support::make_public_keys_for_test(public_key_id, public_key);
+        let public_key_id = PublicKeyId::from(42);
+        let public_keys =
+            test_support::make_public_keys_for_test(public_key_id.clone(), public_key);
         let cup_handler = StandardCupv2Handler::new(&public_keys);
 
         let mut intermediate =
@@ -595,8 +689,9 @@ mod tests {
     #[test]
     fn test_standard_cup_handler_decorate_ipv6_link_local() -> Result<(), anyhow::Error> {
         let (_, public_key) = test_support::make_keys_for_test();
-        let public_key_id: PublicKeyId = 42.try_into()?;
-        let public_keys = test_support::make_public_keys_for_test(public_key_id, public_key);
+        let public_key_id = PublicKeyId::from(42);
+        let public_keys =
+            test_support::make_public_keys_for_test(public_key_id.clone(), public_key);
         let cup_handler = StandardCupv2Handler::new(&public_keys);
 
         let mut intermediate = Intermediate {
@@ -621,12 +716,13 @@ mod tests {
     #[test]
     fn test_verify_response_missing_etag_header() -> Result<(), anyhow::Error> {
         let (_, public_key) = test_support::make_keys_for_test();
-        let public_key_id: PublicKeyId = 12345.try_into()?;
-        let public_keys = test_support::make_public_keys_for_test(public_key_id, public_key);
-        let cup_handler = StandardCupv2Handler::new(&public_keys);
+        let public_key_id = PublicKeyId::from(12345);
+        let public_keys =
+            test_support::make_public_keys_for_test(public_key_id.clone(), public_key);
 
         let mut intermediate =
             test_support::make_standard_intermediate_for_test(Request::default());
+        let cup_handler = StandardCupv2Handler::new(&public_keys);
         let request_metadata = cup_handler.decorate_request(&mut intermediate)?;
 
         // No .header(ETAG, <val>), which is a problem.
@@ -634,7 +730,7 @@ mod tests {
             hyper::Response::builder().status(200).body("foo".as_bytes().to_vec())?;
 
         assert_matches!(
-            cup_handler.verify_response(&request_metadata, &response, public_key_id),
+            cup_handler.verify_response(&request_metadata, &response, &public_key_id),
             Err(CupVerificationError::EtagHeaderMissing)
         );
         Ok(())
@@ -643,8 +739,9 @@ mod tests {
     #[test]
     fn test_verify_response_malformed_etag_header() -> Result<(), anyhow::Error> {
         let (_, public_key) = test_support::make_keys_for_test();
-        let public_key_id: PublicKeyId = 12345.try_into()?;
-        let public_keys = test_support::make_public_keys_for_test(public_key_id, public_key);
+        let public_key_id = PublicKeyId::from(12345);
+        let public_keys =
+            test_support::make_public_keys_for_test(public_key_id.clone(), public_key);
         let cup_handler = StandardCupv2Handler::new(&public_keys);
 
         let mut intermediate =
@@ -657,7 +754,7 @@ mod tests {
             .body("foo".as_bytes().to_vec())?;
 
         assert_matches!(
-            cup_handler.verify_response(&request_metadata, &response, public_key_id),
+            cup_handler.verify_response(&request_metadata, &response, &public_key_id),
             Err(CupVerificationError::EtagNotString(_))
         );
         Ok(())
@@ -667,18 +764,18 @@ mod tests {
     fn test_verify_cached_signature_against_message() -> Result<(), anyhow::Error> {
         let (priv_key, public_key) = test_support::make_keys_for_test();
         let response_body = "bar";
-        let correct_public_key_id: PublicKeyId = 24682468.try_into()?;
-        let wrong_public_key_id: PublicKeyId = 12341234.try_into()?;
+        let correct_public_key_id = PublicKeyId::from(24682468);
+        let wrong_public_key_id = PublicKeyId::from(12341234);
 
         let public_keys =
-            test_support::make_public_keys_for_test(correct_public_key_id, public_key);
+            test_support::make_public_keys_for_test(correct_public_key_id.clone(), public_key);
         let cup_handler = StandardCupv2Handler::new(&public_keys);
         let mut intermediate =
             test_support::make_standard_intermediate_for_test(Request::default());
         let request_metadata = cup_handler.decorate_request(&mut intermediate)?;
         let expected_request_metadata = RequestMetadata {
             request_body: intermediate.serialize_body()?,
-            public_key_id: correct_public_key_id,
+            public_key_id: correct_public_key_id.clone(),
             nonce: request_metadata.nonce,
         };
 
@@ -693,37 +790,37 @@ mod tests {
 
         for (etag, public_key_id, expected_err) in [
             // This etag doesn't even have the form foo:bar.
-            ("bar", correct_public_key_id, Some(CupVerificationError::EtagMalformed)),
+            ("bar", &correct_public_key_id, Some(CupVerificationError::EtagMalformed)),
             // This etag has the form foo:bar, but the latter isn't a real hash.
-            ("foo:bar", correct_public_key_id, Some(CupVerificationError::RequestHashMalformed)),
+            ("foo:bar", &correct_public_key_id, Some(CupVerificationError::RequestHashMalformed)),
             // This hash is the right length, but doesn't decode to the right value.
             (
                 &format!("foo:{}", hex::encode([1; 32])),
-                correct_public_key_id,
+                &correct_public_key_id,
                 Some(CupVerificationError::RequestHashMismatch),
             ),
             // The hash is the right length and the right value.
             // But the signature is malformed.
             (
                 &format!("foo:{expected_hash_hex}"),
-                correct_public_key_id,
+                &correct_public_key_id,
                 Some(CupVerificationError::SignatureMalformed),
             ),
             // The hash is the right length and the right value.
             // But the signature decodes to the wrong value.
             (
                 &format!("{}:{}", hex::encode([1; 64]), expected_hash_hex),
-                correct_public_key_id,
+                &correct_public_key_id,
                 Some(CupVerificationError::SignatureError(ecdsa::Error::new())),
             ),
             // Wrong public key ID.
             (
                 &format!("{expected_signature}:{expected_hash_hex}",),
-                wrong_public_key_id,
+                &wrong_public_key_id,
                 Some(CupVerificationError::SpecifiedPublicKeyIdMissing),
             ),
             // Finally, the happy path.
-            (&format!("{expected_signature}:{expected_hash_hex}",), correct_public_key_id, None),
+            (&format!("{expected_signature}:{expected_hash_hex}",), &correct_public_key_id, None),
         ] {
             let response: Response<Vec<u8>> = hyper::Response::builder()
                 .status(200)
@@ -774,30 +871,30 @@ mod tests {
     #[test]
     fn test_historical_verification() -> Result<(), anyhow::Error> {
         let (private_key_a, public_key_a) = test_support::make_keys_for_test();
-        let public_key_id_a: PublicKeyId = 24682468.try_into()?;
+        let public_key_id_a = PublicKeyId::from(24682468);
         let response_body_a = "foo";
 
         let public_keys = PublicKeys {
-            latest: PublicKeyAndId { id: public_key_id_a, key: public_key_a },
+            latest: PublicKeyAndId { id: public_key_id_a.clone(), key: public_key_a },
             historical: vec![],
         };
         let mut cup_handler = StandardCupv2Handler::new(&public_keys);
         let (request_metadata_a, response_a) =
             make_verify_response_arguments(&cup_handler, private_key_a, response_body_a)?;
         assert_matches!(
-            cup_handler.verify_response(&request_metadata_a, &response_a, public_key_id_a),
+            cup_handler.verify_response(&request_metadata_a, &response_a, &public_key_id_a),
             Ok(_)
         );
 
         // Now introduce a new set of keys,
         let (private_key_b, public_key_b) = test_support::make_keys_for_test();
-        let public_key_id_b: PublicKeyId = 12341234.try_into()?;
+        let public_key_id_b = PublicKeyId::from(12341234);
         let response_body_b = "bar";
 
         // and redefine the cuphandler with new keys and knowledge of historical keys.
         let public_keys = PublicKeys {
-            latest: PublicKeyAndId { id: public_key_id_b, key: public_key_b },
-            historical: vec![PublicKeyAndId { id: public_key_id_a, key: public_key_a }],
+            latest: PublicKeyAndId { id: public_key_id_b.clone(), key: public_key_b },
+            historical: vec![PublicKeyAndId { id: public_key_id_a.clone(), key: public_key_a }],
         };
         cup_handler = StandardCupv2Handler::new(&public_keys);
 
@@ -805,26 +902,32 @@ mod tests {
             make_verify_response_arguments(&cup_handler, private_key_b, response_body_b)?;
         // and verify that the cup handler can verify a newly generated response,
         assert_matches!(
-            cup_handler.verify_response(&request_metadata_b, &response_b, public_key_id_b),
+            cup_handler.verify_response(&request_metadata_b, &response_b, &public_key_id_b),
             Ok(_)
         );
 
         // as well as a response which has already been generated and stored.
         assert_matches!(
-            cup_handler.verify_response(&request_metadata_a, &response_a, public_key_id_a),
+            cup_handler.verify_response(&request_metadata_a, &response_a, &public_key_id_a),
             Ok(_)
         );
 
         // finally, assert that verification fails if either (1) the hash, (2)
         // the stored response, or (3) the key ID itself is wrong.
         assert!(
-            cup_handler.verify_response(&request_metadata_a, &response_a, public_key_id_b).is_err()
+            cup_handler
+                .verify_response(&request_metadata_a, &response_a, &public_key_id_b)
+                .is_err()
         );
         assert!(
-            cup_handler.verify_response(&request_metadata_a, &response_b, public_key_id_a).is_err()
+            cup_handler
+                .verify_response(&request_metadata_a, &response_b, &public_key_id_a)
+                .is_err()
         );
         assert!(
-            cup_handler.verify_response(&request_metadata_b, &response_a, public_key_id_a).is_err()
+            cup_handler
+                .verify_response(&request_metadata_b, &response_a, &public_key_id_a)
+                .is_err()
         );
 
         Ok(())
@@ -884,5 +987,22 @@ mod tests {
 
         headers.insert(X_CUP_SERVER_PROOF, "proof".parse().unwrap());
         assert_eq!(extract_server_proof(&headers).unwrap(), "proof");
+    }
+
+    #[test]
+    fn test_public_key_id_validation_and_serde() {
+        for invalid in ["", "a:b", "a&evil=1", "a#frag", "a+b", "a%41", "a b"] {
+            assert_eq!(PublicKeyId::new(invalid), Err(InvalidPublicKeyId), "{invalid:?}");
+        }
+        let pqc_id: PublicKeyId = serde_json::from_str("\"ML-DSA-44-16\"").unwrap();
+        assert_eq!(pqc_id.as_str(), "ML-DSA-44-16");
+        let legacy_id: PublicKeyId = serde_json::from_str("123").unwrap();
+        assert_eq!(legacy_id, PublicKeyId::from(123));
+        let i64_id = PublicKeyId::deserialize(serde::de::value::I64Deserializer::<
+            serde::de::value::Error,
+        >::new(42))
+        .unwrap();
+        assert_eq!(i64_id, PublicKeyId::from(42));
+        assert!(serde_json::from_str::<PublicKeyId>("-1").is_err());
     }
 }

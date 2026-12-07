@@ -12,7 +12,7 @@ mod tests;
 use crate::{
     common::{App, UserCounting},
     configuration::Config,
-    cup_ecdsa::{CupDecorationError, CupRequest, Cupv2RequestHandler, RequestMetadata},
+    cup::{CupDecorationError, CupRequest, Cupv2RequestHandler, RequestMetadata},
     http_request::Body,
     protocol::{
         PROTOCOL_V3,

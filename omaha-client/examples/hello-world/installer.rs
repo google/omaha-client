@@ -11,7 +11,7 @@
 // https://cs.opensource.google/fuchsia/fuchsia/+/main:src/sys/pkg/lib/omaha-client/src/installer/stub.rs
 
 use futures::{future::LocalBoxFuture, prelude::*};
-use omaha_client::cup_ecdsa::RequestMetadata;
+use omaha_client::cup::RequestMetadata;
 use omaha_client::installer::{AppInstallResult, Installer, Plan, ProgressObserver};
 use omaha_client::protocol::response::Response;
 use omaha_client::request_builder::RequestParams;

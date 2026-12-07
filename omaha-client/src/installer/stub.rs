@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::{
-    cup_ecdsa::RequestMetadata,
+    cup::RequestMetadata,
     protocol::response::{OmahaStatus, Response, UpdateCheck},
     request_builder::RequestParams,
 };

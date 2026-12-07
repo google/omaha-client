@@ -76,12 +76,12 @@ pub struct PrivateKeys {
 }
 
 impl PrivateKeys {
-    pub fn find(&self, id: PublicKeyId) -> Option<&PrivateKey> {
-        if self.latest.id == id {
+    pub fn find(&self, id: &PublicKeyId) -> Option<&PrivateKey> {
+        if &self.latest.id == id {
             return Some(&self.latest.key);
         }
         for pair in &self.historical {
-            if pair.id == id {
+            if &pair.id == id {
                 return Some(&pair.key);
             }
         }
@@ -220,14 +220,14 @@ fn make_etag(
 
     let (public_key_id_str, _nonce_str) = cup2key_val.split_once(':').unwrap();
     let public_key_id: PublicKeyId = public_key_id_str.parse().unwrap();
-    let private_key: &PrivateKey = match private_keys.find(public_key_id) {
+    let private_key: &PrivateKey = match private_keys.find(&public_key_id) {
         Some(pk) => Some(pk),
         None => {
             log::error!(
                 "Could not find public_key_id {:?} in the private_keys map, which only knows about the latest key_id {:?} and the historical key_ids {:?}",
                 public_key_id,
                 private_keys.latest.id,
-                private_keys.historical.iter().map(|pkid| pkid.id).collect::<Vec<_>>(),
+                private_keys.historical.iter().map(|pkid| &pkid.id).collect::<Vec<_>>(),
             );
             None
         }

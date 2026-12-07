@@ -42,17 +42,16 @@ pub struct Config {
 pub mod test_support {
 
     use super::*;
-    use crate::cup_ecdsa::{PublicKeyAndId, PublicKeys};
+    use crate::cup_ecdsa::{PublicKeyAndId, PublicKeyId, PublicKeys};
     use p256::ecdsa::{SigningKey, VerifyingKey};
     use p256::elliptic_curve::Generate as _;
-    use std::convert::TryInto;
 
     /// Handy generator for an updater configuration.  Used to reduce test boilerplate.
     pub fn config_generator() -> Config {
         let signing_key = SigningKey::generate();
         let omaha_public_keys = PublicKeys {
             latest: PublicKeyAndId {
-                id: 42.try_into().unwrap(),
+                id: PublicKeyId::from(42),
                 key: VerifyingKey::from(&signing_key),
             },
             historical: vec![],

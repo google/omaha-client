@@ -10,8 +10,8 @@ use anyhow::Error;
 use derive_builder::Builder;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, header};
-use omaha_client::cup_ecdsa::PublicKeyId;
-use omaha_client::cup_ecdsa::test_support::{
+use omaha_client::cup::PublicKeyId;
+use omaha_client::cup::test_support::{
     make_default_private_key_for_test, make_default_public_key_id_for_test,
 };
 use omaha_client::http_request::{Body, empty_body, to_bytes};
@@ -948,7 +948,7 @@ pub mod tests {
     #[cfg(all(test, feature = "tokio"))]
     #[tokio::test]
     async fn test_custom_signer_and_proof_headers() -> Result<(), Error> {
-        use omaha_client::cup_ecdsa::{
+        use omaha_client::cup::{
             Cupv2RequestHandler, Nonce, PublicKeyAndId, PublicKeys, RequestMetadata,
             StandardCupv2Handler, signature,
         };

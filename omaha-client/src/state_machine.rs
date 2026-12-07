@@ -12,7 +12,7 @@ use crate::{
     async_generator,
     common::{App, CheckOptions, CheckTiming},
     configuration::Config,
-    cup_ecdsa::{CupDecorationError, CupVerificationError, Cupv2Handler, RequestMetadata},
+    cup::{CupDecorationError, CupVerificationError, Cupv2Handler, RequestMetadata},
     http_request::{self, HttpRequest},
     installer::{AppInstallResult, Installer, Plan},
     metrics::{ClockType, Metrics, MetricsReporter, UpdateCheckFailureReason},
@@ -1484,7 +1484,7 @@ mod tests {
             App, CheckOptions, PersistedApp, ProtocolState, UpdateCheckSchedule, UserCounting,
         },
         configuration::Updater,
-        cup_ecdsa::test_support::MockCupv2Handler,
+        cup::test_support::MockCupv2Handler,
         http_request::mock::MockHttpRequest,
         installer::{
             ProgressObserver,

@@ -10,7 +10,7 @@ use crate::{
     app_set::{AppSet, AppSetExt as _},
     async_generator,
     configuration::Config,
-    cup_ecdsa::Cupv2Handler,
+    cup::Cupv2Handler,
     http_request::HttpRequest,
     installer::{Installer, Plan},
     metrics::MetricsReporter,
@@ -27,7 +27,7 @@ use std::rc::Rc;
 use crate::{
     app_set::VecAppSet,
     common::App,
-    cup_ecdsa::test_support::MockCupv2Handler,
+    cup::test_support::MockCupv2Handler,
     http_request::StubHttpRequest,
     installer::stub::{StubInstaller, StubPlan},
     metrics::StubMetricsReporter,

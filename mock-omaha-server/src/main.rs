@@ -8,9 +8,10 @@
 
 use argh::FromArgs;
 
-use mock_omaha_server::{
-    OmahaServer, OmahaServerBuilder, PrivateKeyAndId, PrivateKeys, ResponseAndMetadata,
-};
+use mock_omaha_server::{OmahaServer, OmahaServerBuilder, ResponseAndMetadata};
+#[cfg(feature = "ecdsa")]
+use mock_omaha_server::{PrivateKeyAndId, PrivateKeys};
+#[cfg(feature = "ecdsa")]
 use omaha_client::cup::PublicKeyId;
 use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -39,6 +40,7 @@ struct Args {
     )]
     responses_by_appid: HashMap<String, ResponseAndMetadata>,
 
+    #[cfg(feature = "ecdsa")]
     #[argh(
         option,
         description = "private key ID",
@@ -46,6 +48,7 @@ struct Args {
     )]
     key_id: PublicKeyId,
 
+    #[cfg(feature = "ecdsa")]
     #[argh(
         option,
         description = "path to private key",
@@ -71,6 +74,7 @@ fn parse_responses_by_appid(value: &str) -> Result<HashMap<String, ResponseAndMe
     serde_json::from_str(value).map_err(|e| format!("Parsing failed: {e:?}"))
 }
 
+#[cfg(feature = "ecdsa")]
 pub const DEFAULT_PRIVATE_KEY_ID: &str = "42";
 const EXAMPLE_RESPONSES_BY_APPID: &str = r#"
 {
@@ -89,21 +93,23 @@ const EXAMPLE_RESPONSES_BY_APPID: &str = r#"
 async fn main() -> Result<(), anyhow::Error> {
     let args: Args = argh::from_env();
 
+    let private_keys = cfg_select! {
+        feature = "ecdsa" => Some(PrivateKeys {
+            latest: PrivateKeyAndId {
+                id: args.key_id,
+                key: std::fs::read_to_string(&args.key_path)
+                    .unwrap_or_else(|_| panic!("read from key_path '{:#?}' failed", args.key_path))
+                    .parse()
+                    .expect("failed to parse key"),
+            },
+            historical: vec![],
+        }),
+        _ => None,
+    };
     let server = Arc::new(Mutex::new(
         OmahaServerBuilder::default()
             .responses_by_appid(args.responses_by_appid)
-            .private_keys(PrivateKeys {
-                latest: PrivateKeyAndId {
-                    id: args.key_id,
-                    key: std::fs::read_to_string(&args.key_path)
-                        .unwrap_or_else(|_| {
-                            panic!("read from key_path '{:#?}' failed", args.key_path)
-                        })
-                        .parse()
-                        .expect("failed to parse key"),
-                },
-                historical: vec![],
-            })
+            .private_keys(private_keys)
             .require_cup(args.require_cup)
             .build()
             .expect("omaha server build"),

@@ -11,11 +11,7 @@ use derive_builder::Builder;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, header};
 use omaha_client::cup::PublicKeyId;
-use omaha_client::cup::test_support::{
-    make_default_private_key_for_test, make_default_public_key_id_for_test,
-};
 use omaha_client::http_request::{Body, empty_body, to_bytes};
-use p256::ecdsa::signature::Signer as _;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -82,20 +78,49 @@ impl PrivateKey {
     }
 }
 
-impl From<p256::ecdsa::SigningKey> for PrivateKey {
-    fn from(key: p256::ecdsa::SigningKey) -> Self {
-        Self::new(move |msg| {
-            let sig: p256::ecdsa::Signature = key.sign(msg);
-            sig.to_der().as_bytes().to_vec()
-        })
+#[cfg(feature = "ecdsa")]
+mod ecdsa {
+    use super::{PrivateKey, PrivateKeyAndId, PrivateKeys};
+    use omaha_client::cup::test_support::{
+        make_default_private_key_for_test, make_default_public_key_id_for_test,
+    };
+    use p256::ecdsa::signature::Signer as _;
+
+    impl From<p256::ecdsa::SigningKey> for PrivateKey {
+        fn from(key: p256::ecdsa::SigningKey) -> Self {
+            Self::new(move |msg| {
+                let sig: p256::ecdsa::Signature = key.sign(msg);
+                sig.to_der().as_bytes().to_vec()
+            })
+        }
+    }
+
+    impl std::str::FromStr for PrivateKey {
+        type Err = <p256::ecdsa::SigningKey as std::str::FromStr>::Err;
+
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            s.parse::<p256::ecdsa::SigningKey>().map(Self::from)
+        }
+    }
+
+    pub fn make_default_private_keys_for_test() -> PrivateKeys {
+        PrivateKeys {
+            latest: PrivateKeyAndId {
+                id: make_default_public_key_id_for_test(),
+                key: make_default_private_key_for_test().into(),
+            },
+            historical: vec![],
+        }
     }
 }
 
-impl std::str::FromStr for PrivateKey {
-    type Err = <p256::ecdsa::SigningKey as std::str::FromStr>::Err;
+#[cfg(feature = "ecdsa")]
+pub use self::ecdsa::make_default_private_keys_for_test;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse::<p256::ecdsa::SigningKey>().map(Self::from)
+fn default_private_keys() -> Option<PrivateKeys> {
+    cfg_select! {
+        feature = "ecdsa" => Some(make_default_private_keys_for_test()),
+        _ => None,
     }
 }
 
@@ -122,16 +147,6 @@ impl PrivateKeys {
             }
         }
         None
-    }
-}
-
-pub fn make_default_private_keys_for_test() -> PrivateKeys {
-    PrivateKeys {
-        latest: PrivateKeyAndId {
-            id: make_default_public_key_id_for_test(),
-            key: make_default_private_key_for_test().into(),
-        },
-        historical: vec![],
     }
 }
 
@@ -170,8 +185,8 @@ pub trait Listener {
 pub struct OmahaServer {
     #[builder(default, setter(into))]
     pub responses_by_appid: ResponseMap,
-    #[builder(default = "make_default_private_keys_for_test()")]
-    pub private_keys: PrivateKeys,
+    #[builder(default = "default_private_keys()", setter(into))]
+    pub private_keys: Option<PrivateKeys>,
     #[builder(default = "None")]
     pub etag_override: Option<String>,
     #[builder(default)]
@@ -539,8 +554,10 @@ where
 
     // It is only possible to calculate a CUP proof if the incoming request
     // had a valid cup2key query argument.
-    let induced_proof =
-        make_proof(&req_body, &uri_string, &omaha_server.private_keys, &response_data);
+    let induced_proof = omaha_server
+        .private_keys
+        .as_ref()
+        .and_then(|keys| make_proof(&req_body, &uri_string, keys, &response_data));
 
     if omaha_server.require_cup && induced_proof.is_none() {
         panic!(
@@ -800,6 +817,7 @@ pub mod tests {
         CFut: Future<Output = hyper_util::client::legacy::Client<Conn, Body>>,
         Conn: Connect + Clone + Send + Sync + 'static,
     {
+        let key_id = omaha_client::cup::test_support::make_default_public_key_id_for_test();
         let server_url = start_server(Arc::new(Mutex::new(
             OmahaServerBuilder::default()
                 .responses_by_appid([(
@@ -810,6 +828,13 @@ pub mod tests {
                         ..Default::default()
                     },
                 )])
+                .private_keys(PrivateKeys {
+                    latest: PrivateKeyAndId {
+                        id: key_id.clone(),
+                        key: PrivateKey::new(|msg| msg.to_vec()),
+                    },
+                    historical: vec![],
+                })
                 .require_cup(true)
                 .build()
                 .unwrap(),
@@ -830,13 +855,9 @@ pub mod tests {
             }
         });
         // CUP attached.
-        let request = Request::post(format!(
-            "{}?cup2key={}:nonce",
-            server_url,
-            make_default_public_key_id_for_test()
-        ))
-        .body(Body::from(body.to_string()))
-        .unwrap();
+        let request = Request::post(format!("{server_url}?cup2key={key_id}:nonce"))
+            .body(Body::from(body.to_string()))
+            .unwrap();
 
         let response = client.request(request).await?;
 
@@ -961,7 +982,7 @@ pub mod tests {
         }
 
         let pqc_id = PublicKeyId::new("ML-DSA-44-16")?;
-        let ecdsa_id = make_default_public_key_id_for_test();
+        let legacy_id = omaha_client::cup::test_support::make_default_public_key_id_for_test();
         let server = Mutex::new(
             OmahaServerBuilder::default()
                 .responses_by_appid([("app-1".to_string(), ResponseAndMetadata::default())])
@@ -971,8 +992,8 @@ pub mod tests {
                         key: PrivateKey::new(|msg| msg.to_vec()),
                     },
                     historical: vec![PrivateKeyAndId {
-                        id: ecdsa_id.clone(),
-                        key: make_default_private_key_for_test().into(),
+                        id: legacy_id.clone(),
+                        key: PrivateKey::new(|msg| msg.to_vec()),
                     }],
                 })
                 .require_cup(true)
@@ -996,11 +1017,11 @@ pub mod tests {
             RequestMetadata { request_body: body.clone(), public_key_id: pqc_id.clone(), nonce };
         handler.verify_response(&metadata, &resp, &pqc_id)?;
 
-        let ecdsa_req =
-            Request::post(format!("/?cup2key={ecdsa_id}:{nonce}")).body(Body::from(body))?;
-        let ecdsa_resp = handle_request(ecdsa_req, &server).await?;
-        assert!(ecdsa_resp.headers().contains_key(X_CUP_SERVER_PROOF));
-        assert!(ecdsa_resp.headers().contains_key(header::ETAG));
+        let legacy_req =
+            Request::post(format!("/?cup2key={legacy_id}:{nonce}")).body(Body::from(body))?;
+        let legacy_resp = handle_request(legacy_req, &server).await?;
+        assert!(legacy_resp.headers().contains_key(X_CUP_SERVER_PROOF));
+        assert!(legacy_resp.headers().contains_key(header::ETAG));
         Ok(())
     }
 }

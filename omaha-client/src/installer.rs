@@ -63,7 +63,7 @@ pub trait Installer {
         request_metadata: Option<&'a RequestMetadata>,
         response: &'a Response,
         response_bytes: Vec<u8>,
-        ecdsa_signature: Option<Vec<u8>>,
+        signature: Option<Vec<u8>>,
     ) -> LocalBoxFuture<'a, Result<Self::InstallPlan, Self::Error>>;
 }
 

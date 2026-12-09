@@ -15,7 +15,7 @@ use omaha_client::cup_ecdsa::test_support::{
     make_default_private_key_for_test, make_default_public_key_id_for_test,
 };
 use omaha_client::http_request::{Body, empty_body, to_bytes};
-use p256::ecdsa::signature::Signer;
+use p256::ecdsa::signature::Signer as _;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -59,9 +59,45 @@ impl Default for ResponseAndMetadata {
     }
 }
 
-// The corresponding private key to lib/omaha-client's PublicKey. For testing
-// only, since omaha-client never needs to hold a private key.
-pub type PrivateKey = p256::ecdsa::SigningKey;
+type SignFn = dyn Fn(&[u8]) -> Vec<u8> + Send + Sync;
+
+/// Signing key returning raw CUP signature bytes over the 32-byte transaction
+/// hash. For testing only, since omaha-client never needs to hold a private key.
+#[derive(Clone)]
+pub struct PrivateKey(Arc<SignFn>);
+
+impl std::fmt::Debug for PrivateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrivateKey").finish_non_exhaustive()
+    }
+}
+
+impl PrivateKey {
+    pub fn new(signer: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(signer))
+    }
+
+    pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        (self.0)(msg)
+    }
+}
+
+impl From<p256::ecdsa::SigningKey> for PrivateKey {
+    fn from(key: p256::ecdsa::SigningKey) -> Self {
+        Self::new(move |msg| {
+            let sig: p256::ecdsa::Signature = key.sign(msg);
+            sig.to_der().as_bytes().to_vec()
+        })
+    }
+}
+
+impl std::str::FromStr for PrivateKey {
+    type Err = <p256::ecdsa::SigningKey as std::str::FromStr>::Err;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse::<p256::ecdsa::SigningKey>().map(Self::from)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PrivateKeyAndId {
@@ -93,7 +129,7 @@ pub fn make_default_private_keys_for_test() -> PrivateKeys {
     PrivateKeys {
         latest: PrivateKeyAndId {
             id: make_default_public_key_id_for_test(),
-            key: make_default_private_key_for_test(),
+            key: make_default_private_key_for_test().into(),
         },
         historical: vec![],
     }
@@ -202,12 +238,14 @@ impl Listener for tokio::net::TcpListener {
     }
 }
 
-fn make_etag(
+const X_CUP_SERVER_PROOF: &str = "x-cup-server-proof";
+
+fn make_proof(
     request_body: &[u8],
     uri: &str,
     private_keys: &PrivateKeys,
     response_data: &[u8],
-) -> Option<String> {
+) -> Option<(PublicKeyId, String)> {
     if uri == "/" {
         return None;
     }
@@ -220,7 +258,7 @@ fn make_etag(
 
     let (public_key_id_str, _nonce_str) = cup2key_val.split_once(':').unwrap();
     let public_key_id: PublicKeyId = public_key_id_str.parse().unwrap();
-    let private_key: &PrivateKey = match private_keys.find(&public_key_id) {
+    let private_key = match private_keys.find(&public_key_id) {
         Some(pk) => Some(pk),
         None => {
             log::error!(
@@ -242,8 +280,8 @@ fn make_etag(
     hasher.update(&*cup2key_val);
     let transaction_hash = hasher.finalize();
 
-    let sig: p256::ecdsa::Signature = private_key.sign(&transaction_hash);
-    Some(format!("{}:{}", hex::encode(sig.to_der()), hex::encode(request_hash)))
+    let sig = private_key.sign(&transaction_hash);
+    Some((public_key_id, format!("{}:{}", hex::encode(sig), hex::encode(request_hash))))
 }
 
 pub async fn handle_request<B>(
@@ -499,19 +537,25 @@ where
         .status(StatusCode::OK)
         .header(header::CONTENT_LENGTH, response_data.len());
 
-    // It is only possible to calculate an induced etag if the incoming request
+    // It is only possible to calculate a CUP proof if the incoming request
     // had a valid cup2key query argument.
-    let induced_etag: Option<String> =
-        make_etag(&req_body, &uri_string, &omaha_server.private_keys, &response_data);
+    let induced_proof =
+        make_proof(&req_body, &uri_string, &omaha_server.private_keys, &response_data);
 
-    if omaha_server.require_cup && induced_etag.is_none() {
+    if omaha_server.require_cup && induced_proof.is_none() {
         panic!(
             "mock-omaha-server was configured to expect CUP, but we received a request without it."
         );
     }
 
-    if let Some(etag) = omaha_server.etag_override.as_ref().or(induced_etag.as_ref()) {
+    if let Some(etag) = omaha_server.etag_override.as_ref() {
         builder = builder.header(header::ETAG, etag);
+    } else if let Some((key_id, proof)) = induced_proof.as_ref() {
+        builder = builder.header(X_CUP_SERVER_PROOF, proof);
+        // Match AUS: omit ETag for ML-DSA-44 keys to avoid duplicating large signatures.
+        if !key_id.as_str().to_ascii_uppercase().starts_with("ML-DSA-44-") {
+            builder = builder.header(header::ETAG, proof);
+        }
     }
 
     Ok(builder.body(Body::from(response_data)).unwrap())
@@ -899,5 +943,64 @@ pub mod tests {
                 .build_http()
         },
         cup_expect_panic: "hyper::Error(IncompleteMessage)",
+    }
+
+    #[cfg(all(test, feature = "tokio"))]
+    #[tokio::test]
+    async fn test_custom_signer_and_proof_headers() -> Result<(), Error> {
+        use omaha_client::cup_ecdsa::{
+            Cupv2RequestHandler, Nonce, PublicKeyAndId, PublicKeys, RequestMetadata,
+            StandardCupv2Handler, signature,
+        };
+
+        struct EchoVerifier;
+        impl signature::Verifier<Vec<u8>> for EchoVerifier {
+            fn verify(&self, msg: &[u8], sig: &Vec<u8>) -> Result<(), signature::Error> {
+                (sig.as_slice() == msg).then_some(()).ok_or_else(signature::Error::new)
+            }
+        }
+
+        let pqc_id = PublicKeyId::new("ML-DSA-44-16")?;
+        let ecdsa_id = make_default_public_key_id_for_test();
+        let server = Mutex::new(
+            OmahaServerBuilder::default()
+                .responses_by_appid([("app-1".to_string(), ResponseAndMetadata::default())])
+                .private_keys(PrivateKeys {
+                    latest: PrivateKeyAndId {
+                        id: pqc_id.clone(),
+                        key: PrivateKey::new(|msg| msg.to_vec()),
+                    },
+                    historical: vec![PrivateKeyAndId {
+                        id: ecdsa_id.clone(),
+                        key: make_default_private_key_for_test().into(),
+                    }],
+                })
+                .require_cup(true)
+                .build()?,
+        );
+
+        let body = json!({ "request": { "app": [] } }).to_string().into_bytes();
+        let nonce = Nonce::from([0xab; 32]);
+        let req =
+            Request::post(format!("/?cup2key={pqc_id}:{nonce}")).body(Body::from(body.clone()))?;
+        let resp = handle_request(req, &server).await?;
+        assert!(resp.headers().contains_key(X_CUP_SERVER_PROOF));
+        assert!(!resp.headers().contains_key(header::ETAG));
+        let (parts, resp_body) = resp.into_parts();
+        let resp = Response::from_parts(parts, to_bytes(resp_body).await?.to_vec());
+        let handler = StandardCupv2Handler::new(PublicKeys {
+            latest: PublicKeyAndId { id: pqc_id.clone(), key: EchoVerifier },
+            historical: vec![],
+        });
+        let metadata =
+            RequestMetadata { request_body: body.clone(), public_key_id: pqc_id.clone(), nonce };
+        handler.verify_response(&metadata, &resp, &pqc_id)?;
+
+        let ecdsa_req =
+            Request::post(format!("/?cup2key={ecdsa_id}:{nonce}")).body(Body::from(body))?;
+        let ecdsa_resp = handle_request(ecdsa_req, &server).await?;
+        assert!(ecdsa_resp.headers().contains_key(X_CUP_SERVER_PROOF));
+        assert!(ecdsa_resp.headers().contains_key(header::ETAG));
+        Ok(())
     }
 }

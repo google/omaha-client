@@ -11,7 +11,7 @@ use argh::FromArgs;
 use mock_omaha_server::{
     OmahaServer, OmahaServerBuilder, PrivateKeyAndId, PrivateKeys, ResponseAndMetadata,
 };
-use omaha_client::cup_ecdsa::PublicKeyId;
+use omaha_client::cup::PublicKeyId;
 use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};

@@ -9,7 +9,7 @@
 use super::*;
 use crate::{
     configuration::test_support::config_generator,
-    cup_ecdsa::{
+    cup::{
         PublicKeyAndId, PublicKeyId, PublicKeys, StandardCupv2Handler,
         test_support::MockCupv2Handler,
     },

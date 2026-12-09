@@ -16,7 +16,7 @@ pub mod async_generator;
 pub mod clock;
 pub mod common;
 pub mod configuration;
-pub mod cup_ecdsa;
+pub mod cup;
 pub mod http_request;
 pub mod http_uri_ext;
 pub mod installer;

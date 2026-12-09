@@ -17,7 +17,7 @@ use {
     omaha_client::{
         common::App,
         configuration::{Config, Updater},
-        cup_ecdsa::EcdsaCupv2Handler,
+        cup::EcdsaCupv2Handler,
         protocol::{Cohort, request::OS},
         state_machine::StateMachineBuilder,
         time::StandardTimeSource,

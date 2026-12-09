@@ -6,9 +6,7 @@
 // This file may not be copied, modified, or distributed except according to
 // those terms.
 
-use crate::{
-    cup_ecdsa::RequestMetadata, protocol::response::Response, request_builder::RequestParams,
-};
+use crate::{cup::RequestMetadata, protocol::response::Response, request_builder::RequestParams};
 use futures::future::{BoxFuture, LocalBoxFuture};
 
 pub mod stub;

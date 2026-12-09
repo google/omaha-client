@@ -11,6 +11,7 @@ use argh::FromArgs;
 use mock_omaha_server::{
     OmahaServer, OmahaServerBuilder, PrivateKeyAndId, PrivateKeys, ResponseAndMetadata,
 };
+use omaha_client::cup_ecdsa::PublicKeyId;
 use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -41,9 +42,9 @@ struct Args {
     #[argh(
         option,
         description = "private key ID",
-        default = "DEFAULT_PRIVATE_KEY_ID.try_into().expect(\"key parse\")"
+        default = "DEFAULT_PRIVATE_KEY_ID.parse().expect(\"key parse\")"
     )]
-    key_id: u64,
+    key_id: PublicKeyId,
 
     #[argh(
         option,
@@ -70,7 +71,7 @@ fn parse_responses_by_appid(value: &str) -> Result<HashMap<String, ResponseAndMe
     serde_json::from_str(value).map_err(|e| format!("Parsing failed: {e:?}"))
 }
 
-pub const DEFAULT_PRIVATE_KEY_ID: i32 = 42;
+pub const DEFAULT_PRIVATE_KEY_ID: &str = "42";
 const EXAMPLE_RESPONSES_BY_APPID: &str = r#"
 {
   "appid_01": {
